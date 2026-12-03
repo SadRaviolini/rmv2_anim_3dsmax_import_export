@@ -1,5 +1,9 @@
 __pycache__/
 *.pyc
 *.zip
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 # Reference files extracted from the games - CA's assets, local only.
 samples/

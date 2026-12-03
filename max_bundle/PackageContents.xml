@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationPackage
+    SchemaVersion="1.0"
+    AutodeskProduct="3ds Max"
+    ProductType="Application"
+    Name="Total War RMV2 and Anim Tools"
+    AppVersion="0.1.0"
+    Description="Import and export Total War .rigid_model_v2 (v5-v8) and .anim (v4-v8) assets in Autodesk 3ds Max 2026."
+    AppNameSpace="appstore.exchange.autodesk.com"
+    Author="SadRaviolini"
+    HelpFile="./Contents/docs/MAX_2026_GUIDE.md"
+    ProductCode="{7B9D4A6E-3F81-4E55-B2D4-9E14783A2601}"
+    UpgradeCode="{C8A2E510-7D42-48A9-95B1-4F62C3D18E02}"
+>
+  <CompanyDetails
+      Name="SadRaviolini"
+      Url="https://github.com/SadRaviolini/rmv2_anim_3dsmax_import_export"
+      Email=""
+  />
+  <RuntimeRequirements
+      OS="Win64"
+      Platform="3ds Max"
+      SeriesMin="2025"
+      SeriesMax="2026"
+  />
+  <Components Description="macroscripts parts">
+    <RuntimeRequirements
+        OS="Win64"
+        Platform="3ds Max"
+        SeriesMin="2025"
+        SeriesMax="2026"
+    />
+    <ComponentEntry
+        AppName="TotalWarRMV2Macros"
+        Version="0.1.0"
+        ModuleName="./Contents/MacroScripts/TotalWarRMV2.mcr"
+        AppDescription="MacroScripts for Total War RMV2 and Anim import/export and dockable tool panel."
+    />
+  </Components>
+  <Components Description="post-start-up scripts parts">
+    <RuntimeRequirements
+        OS="Win64"
+        Platform="3ds Max"
+        SeriesMin="2025"
+        SeriesMax="2026"
+    />
+    <ComponentEntry
+        AppName="TotalWarRMV2Startup"
+        Version="0.1.0"
+        ModuleName="./Contents/Post-Start-Up_Scripts/TotalWarRMV2_Startup.ms"
+        AppDescription="Configures Python sys.path and registers the Total War menu bar via #cuiRegisterMenus."
+    />
+  </Components>
+</ApplicationPackage>

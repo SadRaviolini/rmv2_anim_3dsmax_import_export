@@ -1,0 +1,71 @@
+"""Material preview construction for Total War RMV2 assets in 3ds Max."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from .max_backend import MaxSceneBackend
+
+_TT_DIFFUSE = 0
+_TT_NORMAL = 1
+_TT_MASK = 3
+_TT_SPECULAR = 11
+_TT_GLOSS = 12
+_TT_BASE_COLOUR = 27
+_TT_MATERIAL_MAP = 29
+
+_ALT_EXTENSIONS = (".dds", ".png", ".tga", ".jpg")
+
+
+def resolve_texture_path(pack_path: str, texture_root: str) -> str | None:
+    """Resolve a pack-relative texture path against `texture_root`, trying alternate extensions."""
+    if not pack_path or not texture_root:
+        return None
+    rel = pack_path.replace("\\", os.sep).replace("/", os.sep).lstrip(os.sep)
+    candidate = os.path.join(texture_root, rel)
+    if os.path.isfile(candidate):
+        return candidate
+    stem = os.path.splitext(candidate)[0]
+    for ext in _ALT_EXTENSIONS:
+        alt = stem + ext
+        if os.path.isfile(alt):
+            return alt
+    return None
+
+
+def build_material(
+    backend: MaxSceneBackend,
+    name: str,
+    textures: list[tuple[int, str]],
+    alpha_mode: str = "OPAQUE",
+    texture_root: str = "",
+) -> Any:
+    """Create and return a 3ds Max PhysicalMaterial preview from RMV2 texture slots.
+
+    Note: The created material is for viewport preview only; the exporter reads
+    exact pack-relative texture paths from `MeshSettings.textures` in AppData.
+    """
+    by_type = {int(ttype): path for ttype, path in textures if path}
+
+    def _resolve(ttype: int) -> str | None:
+        raw = by_type.get(ttype)
+        return resolve_texture_path(raw, texture_root) if raw else None
+
+    base_color_path = _resolve(_TT_BASE_COLOUR) or _resolve(_TT_DIFFUSE)
+    normal_path = _resolve(_TT_NORMAL)
+    material_map_path = _resolve(_TT_MATERIAL_MAP)
+    gloss_path = _resolve(_TT_GLOSS)
+    specular_path = _resolve(_TT_SPECULAR)
+    mask_path = _resolve(_TT_MASK)
+
+    return backend.create_pbr_material(
+        name=name,
+        base_color_path=base_color_path,
+        normal_path=normal_path,
+        material_map_path=material_map_path,
+        gloss_path=gloss_path,
+        specular_path=specular_path,
+        mask_path=mask_path,
+        alpha_mode=alpha_mode,
+    )

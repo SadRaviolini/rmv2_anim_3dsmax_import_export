@@ -1,0 +1,533 @@
+"""Importer: .rigid_model_v2 (v5-v8) -> 3ds Max scene hierarchy, meshes, and materials."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import numpy as np
+
+from tw_formats import rmv2_format as rf
+
+from . import materials as rmv2_materials
+from . import math3d, mesh_build, metadata, scene_layout, skeleton
+from .max_backend import MaxSceneBackend, get_default_backend
+
+
+class Rmv2ImportError(Exception):
+    """Raised when a .rigid_model_v2 file cannot be imported."""
+
+
+def _bytes_to_hex(raw: bytes) -> str:
+    return bytes(raw).hex()
+
+
+def _rope_graph(model: rf.RmvModel) -> rf.RopeGraph | None:
+    material = model.material
+    if (
+        material.material_id != rf.MAT_ROPE
+        or model.mesh.vertex_count
+        or not getattr(material, "trailing", b"")
+    ):
+        return None
+    return rf.decode_rope(material.trailing)
+
+
+def _cloth_skeleton(model: rf.RmvModel) -> rf.ClothSkeleton | None:
+    material = model.material
+    if material.material_id != rf.MAT_WEIGHTED_CLOTH:
+        return None
+    return rf.decode_cloth_skeleton(getattr(material, "trailing", b""))
+
+
+def _build_extra_json(material: Any, model: rf.RmvModel) -> str:
+    """Preserve rarely-edited raw fields for lossless re-export."""
+    extra: dict[str, Any] = {}
+    if isinstance(material, rf.WeightedMaterial):
+        identity = (rf.IDENTITY_3X4, rf.IDENTITY_3X4, rf.IDENTITY_3X4)
+        matrices = tuple(tuple(float(v) for v in m) for m in material.matrices)
+        if matrices != identity:
+            extra["matrices"] = [list(m) for m in matrices]
+        if tuple(material.padding2) != (0, 0):
+            extra["padding2"] = list(material.padding2)
+        if any(material.padding124):
+            extra["padding124"] = _bytes_to_hex(material.padding124)
+        if material.string_params:
+            extra["string_params"] = [[i, v] for i, v in material.string_params]
+        if material.float_params:
+            extra["float_params"] = [[i, float(v)] for i, v in material.float_params]
+        other_ints = [
+            [i, v] for i, v in material.int_params if i != rf.INT_PARAM_ALPHA
+        ]
+        if other_ints:
+            extra["int_params"] = other_ints
+        alpha = material.get_int_param(rf.INT_PARAM_ALPHA)
+        if alpha not in (None, rf.ALPHA_MODE_OPAQUE, rf.ALPHA_MODE_TRANSPARENT):
+            extra["alpha_raw"] = int(alpha)
+        if material.vec4_params:
+            extra["vec4_params"] = [[i, list(v)] for i, v in material.vec4_params]
+    elif isinstance(material, rf.DecalMaterial):
+        extra["material_kind"] = "decal"
+        extra["decal_values"] = [float(v) for v in material.values]
+    elif isinstance(material, rf.TerrainTileMaterial):
+        extra["material_kind"] = "terrain_tile"
+        extra["terrain_words"] = [int(v) for v in material.unknowns]
+    elif isinstance(material, rf.NamedMaterial):
+        extra["material_kind"] = "named"
+        extra["named_words"] = [int(v) for v in material.values]
+    elif isinstance(material, rf.PointLightMaterial):
+        extra["material_kind"] = "point_light"
+        if material.second_name:
+            extra["second_name"] = material.second_name
+    elif isinstance(material, rf.EmptyMaterial):
+        extra["material_kind"] = "empty"
+
+    if getattr(material, "trailing", b""):
+        extra["material_trailing"] = _bytes_to_hex(material.trailing)
+    if _rope_graph(model) is not None:
+        extra["rope_vertex_format"] = int(material.vertex_format)
+        extra["rope_bbox"] = [list(model.bbox_min), list(model.bbox_max)]
+    if model.section_tail:
+        extra["section_tail"] = _bytes_to_hex(model.section_tail)
+    if model.indices_first:
+        extra["indices_first"] = True
+        extra["declared_section_size"] = int(model.declared_section_size or 0)
+    if model.declared_vertex_count is not None:
+        extra["declared_vertex_count"] = int(model.declared_vertex_count)
+    if (
+        not model.mesh.vertex_count
+        and len(model.mesh.indices)
+        and _rope_graph(model) is None
+    ):
+        extra["index_only"] = _bytes_to_hex(model.mesh.indices.astype("<u2").tobytes())
+        extra["index_only_bbox"] = [
+            list(map(float, model.bbox_min)),
+            list(map(float, model.bbox_max)),
+        ]
+        extra["index_only_pivot"] = [float(v) for v in material.pivot]
+        extra["index_only_vertex_format"] = int(material.vertex_format)
+    if any(model.shader_extra):
+        extra["shader_extra"] = _bytes_to_hex(model.shader_extra)
+    if any(model.shader_zero):
+        extra["shader_zero"] = _bytes_to_hex(model.shader_zero)
+    return json.dumps(extra) if extra else ""
+
+
+def _build_mesh_settings(model: rf.RmvModel, material: Any) -> metadata.MeshSettings:
+    mat_name = rf.MATERIAL_NAMES.get(material.material_id)
+    alpha = material.get_int_param(rf.INT_PARAM_ALPHA) if hasattr(material, "get_int_param") else None
+    if alpha is None:
+        alpha_mode = "NONE"
+    else:
+        alpha_mode = "OPAQUE" if alpha == 0 else "TRANSPARENT"
+
+    textures = [
+        metadata.TextureSlot.from_int(ttype, path)
+        for ttype, path in getattr(material, "textures", [])
+    ]
+    return metadata.MeshSettings(
+        model_name=str(material.model_name)[:31],
+        vertex_format=metadata.VERTEX_FORMAT_FROM_INT.get(material.vertex_format, "AUTO"),
+        material_id=mat_name if mat_name is not None else "OTHER",
+        material_id_raw=int(material.material_id),
+        alpha_mode=alpha_mode,
+        render_flag=int(model.render_flag),
+        shader_name=str(model.shader_name).rstrip("\0"),
+        texture_directory=str(getattr(material, "texture_directory", "")),
+        filters=str(getattr(material, "filters", "")),
+        matrix_index=int(getattr(material, "matrix_index", -1)),
+        parent_matrix_index=int(getattr(material, "parent_matrix_index", -1)),
+        textures=textures,
+        textures_initialized=True,
+        extra_json=_build_extra_json(material, model),
+    )
+
+
+def _store_collider(backend: MaxSceneBackend, node: Any, material: Any, scale: float, pivot_max: np.ndarray) -> None:
+    if material.material_id != rf.MAT_COLLISION_SHAPE:
+        return
+    sphere = rf.decode_sphere_collider(getattr(material, "trailing", b""))
+    if sphere is None:
+        return
+    settings = metadata.read_mesh_settings(backend, node)
+    extra = json.loads(settings.extra_json) if settings.extra_json else {}
+    centre = np.array(math3d.game_to_max_v(sphere.centre), dtype=np.float64) * float(scale)
+    extra["collider_centre"] = (centre - pivot_max).tolist()
+    extra["collider_radius"] = float(sphere.radius) * float(scale)
+    settings.extra_json = json.dumps(extra)
+    metadata.write_mesh_settings(backend, node, settings)
+
+
+def _build_cloth_skeleton(
+    backend: MaxSceneBackend,
+    name: str,
+    skel: rf.ClothSkeleton,
+    scale: float,
+    parent_lod: Any,
+    layer_name: str,
+) -> Any:
+    """Create a 3ds Max bone hierarchy for a weighted cloth's own skeleton."""
+    conv = math3d.GAME_TO_MAX_M3
+    inv_bind = skel.bones["inv_bind"].astype(np.float64)
+    frames = np.tile(np.eye(4), (len(inv_bind), 1, 1))
+    frames[:, :3, :] = inv_bind
+    bone_frames = np.linalg.inv(frames)
+
+    world_mats = []
+    for frame in bone_frames:
+        m = np.eye(4, dtype=np.float64)
+        m[:3, :3] = conv @ frame[:3, :3] @ conv.T
+        m[:3, 3] = (conv @ frame[:3, 3]) * float(scale)
+        world_mats.append(m)
+
+    heads = np.array([m[:3, 3] for m in world_mats])
+    length = 0.1 * float(scale)
+    if len(heads) > 1:
+        gaps = np.linalg.norm(heads[:, None] - heads[None], axis=2)
+        np.fill_diagonal(gaps, np.inf)
+        nearest = float(np.median(gaps.min(axis=1)))
+        if np.isfinite(nearest) and nearest > 1e-4:
+            length = nearest * 0.5
+
+    skel_root = backend.create_dummy(name=name, parent=parent_lod, size=0.05)
+    backend.add_node_to_layer(layer_name, skel_root)
+    metadata.write_skeleton_settings(
+        backend,
+        skel_root,
+        metadata.SkeletonSettings(
+            is_rmv2_skeleton=True,
+            is_cloth_skeleton=True,
+            skeleton_name=name,
+        ),
+    )
+    for k, m4 in enumerate(world_mats):
+        bname = skel.bone_name(k) or f"bone_{k}"
+        bnode = backend.create_bone(bname, m4, length, parent=skel_root)
+        backend.add_node_to_layer(layer_name, bnode)
+        metadata.write_bone_metadata(
+            backend, bnode, metadata.BoneMetadata(bone_index=k, original_name=bname)
+        )
+    return skel_root
+
+
+def _cloth_drives(
+    skel: rf.ClothSkeleton,
+    cloth: rf.ClothGraph,
+    cloth_positions: np.ndarray,
+    tolerance: float = 0.02,
+) -> bool:
+    inv_bind = skel.bones["inv_bind"].astype(np.float64)
+    frames = np.tile(np.eye(4), (len(inv_bind), 1, 1))
+    frames[:, :3, :] = inv_bind
+    origins = np.linalg.inv(frames)[:, :3, 3]
+    particles = skel.bones["particle"].astype(np.int64)
+    if (
+        len(particles) != cloth.particle_count
+        or cloth.particle_count > len(cloth_positions)
+        or (len(particles) and int(particles.max()) >= cloth.particle_count)
+    ):
+        return False
+    gaps = np.linalg.norm(origins - cloth_positions[particles], axis=1)
+    return bool(gaps.max() <= tolerance) if len(gaps) else False
+
+
+def _bind_cloths(backend: MaxSceneBackend, cloths: list, weighted: list) -> None:
+    graphs = [rf.decode_cloth(getattr(m.material, "trailing", b"")) for m, _ in cloths]
+    taken: set[int] = set()
+    for skel, skel_root in weighted:
+        if skel_root is None:
+            continue
+        for k, ((cloth_model, cloth_node), graph) in enumerate(zip(cloths, graphs)):
+            if k in taken or graph is None:
+                continue
+            if _cloth_drives(skel, graph, cloth_model.mesh.positions):
+                backend.set_node_parent(cloth_node, skel_root, keep_world=True)
+                taken.add(k)
+                break
+
+
+def _record_rope_attach_offsets(
+    backend: MaxSceneBackend,
+    rope_node: Any,
+    rope: rf.RopeGraph,
+    models: list[rf.RmvModel],
+) -> None:
+    positions = rope.nodes["position"].astype(np.float64)
+    offsets: dict[str, list[float]] = {}
+    for (vertex, cloth), from_start in (
+        (rope.start_attachment, True),
+        (rope.end_attachment, False),
+    ):
+        if vertex < 0 or cloth < 0 or cloth >= len(models):
+            continue
+        cloth_model = models[cloth]
+        if (
+            getattr(cloth_model.material, "material_id", None) != rf.MAT_CLOTH
+            or vertex >= cloth_model.mesh.vertex_count
+        ):
+            continue
+        end = "start" if from_start else "end"
+        particle = cloth_model.mesh.positions[vertex].astype(np.float64)
+        offsets[end] = (positions[0 if from_start else -1] - particle).tolist()
+    if offsets:
+        settings = metadata.read_mesh_settings(backend, rope_node)
+        extra = json.loads(settings.extra_json) if settings.extra_json else {}
+        extra["rope_attach_offsets"] = offsets
+        settings.extra_json = json.dumps(extra)
+        metadata.write_mesh_settings(backend, rope_node, settings)
+
+
+def _collect_attach_points(rmv: rf.RmvFile) -> list[rf.RmvAttachmentPoint]:
+    for lod in rmv.lods:
+        for model in lod.models:
+            aps = getattr(model.material, "attachment_points", None)
+            if aps:
+                return list(aps)
+    return []
+
+
+def import_file(
+    backend: MaxSceneBackend | None,
+    filepath: str,
+    options: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any], list[str]]:
+    """Import one `.rigid_model_v2` (v5-8) file into 3ds Max.
+
+    Returns `(root_node, stats, warnings)`.
+    """
+    if backend is None:
+        backend = get_default_backend()
+    opts = dict(options or {})
+    warnings: list[str] = []
+
+    with open(filepath, "rb") as handle:
+        data = handle.read()
+    try:
+        rmv = rf.load(data)
+    except rf.RmvFormatError as exc:
+        raise Rmv2ImportError(str(exc)) from exc
+
+    if rmv.version not in metadata.RMV2_VERSIONS:
+        raise Rmv2ImportError(
+            f"Unsupported .rigid_model_v2 version {rmv.version}; "
+            "Phase 1 supports versions 5-8 (legacy Shogun 2 v1-3 will be added in Phase 2)."
+        )
+
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    scale = float(opts.get("global_scale", 1.0))
+
+    with backend.undo_block(f"Import Total War RMV2 ({stem})"):
+        skel_root = None
+        if opts.get("attach_skeleton", True):
+            skel_root = skeleton.find_context_skeleton(backend)
+
+        root = scene_layout.new_root(
+            backend, stem, skeleton_name=rmv.skeleton_name, version=rmv.version
+        )
+        if skel_root is not None:
+            scene_layout.adopt_skeleton(backend, root, skel_root)
+
+        skel_settings = (
+            metadata.read_skeleton_settings(backend, skel_root)
+            if skel_root is not None
+            else None
+        )
+        skel_is_building = (
+            skel_settings is not None
+            and skel_settings.skeleton_name.strip().lower() == "building"
+        )
+        attach_by_matrix_index = (
+            skel_is_building
+            and rmv.skeleton_name.strip().lower() in ("", "building")
+        )
+
+        attach_points = _collect_attach_points(rmv)
+        root_settings = metadata.RootSettings(
+            is_rmv2_root=True,
+            version=int(rmv.version),
+            skeleton_name=rmv.skeleton_name,
+            attach_points=[
+                metadata.AttachPointData(
+                    name=ap.name,
+                    bone_index=int(ap.bone_index),
+                    matrix=[float(v) for v in ap.matrix],
+                )
+                for ap in attach_points
+            ],
+            lod_overrides=metadata.default_lod_overrides(
+                rmv.version, rigged=(skel_root is not None and not skel_is_building)
+            ),
+        )
+        metadata.write_root_settings(backend, root, root_settings)
+
+        bone_nodes_by_idx = (
+            skeleton.bone_nodes_by_index(backend, skel_root)
+            if skel_root is not None
+            else {}
+        )
+
+        lods = rmv.lods
+        if opts.get("import_lods", "ALL") == "FIRST":
+            lods = lods[:1]
+
+        stats = {"lods": 0, "meshes": 0, "vertices": 0, "triangles": 0}
+        lod_pairs: list[tuple[int, Any]] = []
+
+        for lod_index, lod in enumerate(lods):
+            lod_level = int(lod.lod_level if rmv.version >= 7 else lod_index)
+            lod_name = f"{stem}_lod{lod_index}"
+            lod_node = scene_layout.new_lod(
+                backend,
+                root,
+                lod_name,
+                level=lod_level,
+                camera_distance=float(lod.camera_distance),
+                quality_level=int(lod.quality_level),
+                lod_values_set=True,
+            )
+            lod_pairs.append((lod_level, lod_node))
+            stats["lods"] += 1
+
+            cloths: list[tuple[rf.RmvModel, Any]] = []
+            weighted: list[tuple[rf.ClothSkeleton, Any]] = []
+            ropes: list[tuple[rf.RopeGraph, Any]] = []
+
+            for mesh_index, model in enumerate(lod.models):
+                material = model.material
+                mesh_data = model.mesh
+                name = material.model_name or f"{stem}_mesh{mesh_index}"
+                if len(lods) > 1:
+                    name = f"{name}_lod{lod_index}"
+
+                pivot_max = (
+                    np.array(math3d.game_to_max_v(material.pivot), dtype=np.float64)
+                    * scale
+                )
+                settings = _build_mesh_settings(model, material)
+
+                cloth_skel = _cloth_skeleton(model)
+                if cloth_skel is not None:
+                    c_skel_root = _build_cloth_skeleton(
+                        backend, f"{name}_skeleton", cloth_skel, scale, lod_node, lod_name
+                    )
+                    node = mesh_build.build_mesh_node(
+                        backend=backend,
+                        name=name,
+                        mesh_data=mesh_data,
+                        version=rmv.version,
+                        scale=scale,
+                        pivot_max=pivot_max,
+                        settings=settings,
+                        parent=lod_node,
+                        layer_name=lod_name,
+                        skeleton_root=c_skel_root,
+                        warnings=warnings,
+                    )
+                    weighted.append((cloth_skel, c_skel_root))
+                elif (rope := _rope_graph(model)) is not None:
+                    rope_pos = math3d.game_to_max_points(rope.nodes["position"]) * scale
+                    rope_edges = np.stack([rope.links["i"], rope.links["j"]], axis=1)
+                    world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
+                    node = backend.create_rope_node(
+                        name=name,
+                        positions=rope_pos,
+                        edges=rope_edges,
+                        radius=float(rope.radius) * scale,
+                        world_mat4=world_mat4,
+                        parent=lod_node,
+                    )
+                    backend.add_node_to_layer(lod_name, node)
+                    metadata.write_mesh_settings(backend, node, settings)
+                    mesh_build.store_extra_attributes(
+                        backend,
+                        node,
+                        {
+                            "rope_inv_mass": rope.nodes["inv_mass"][:, None],
+                            "rope_u": rope.nodes["u"][:, None],
+                        },
+                    )
+                    ropes.append((rope, node))
+                elif not mesh_data.vertex_count:
+                    world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
+                    node = backend.create_mesh_node(
+                        name=name,
+                        positions=np.zeros((0, 3), dtype=np.float32),
+                        tris=np.zeros((0, 3), dtype=np.int32),
+                        world_mat4=world_mat4,
+                        parent=lod_node,
+                    )
+                    backend.add_node_to_layer(lod_name, node)
+                    metadata.write_mesh_settings(backend, node, settings)
+                else:
+                    node = mesh_build.build_mesh_node(
+                        backend=backend,
+                        name=name,
+                        mesh_data=mesh_data,
+                        version=rmv.version,
+                        scale=scale,
+                        pivot_max=pivot_max,
+                        settings=settings,
+                        parent=lod_node,
+                        layer_name=lod_name,
+                        skeleton_root=None if attach_by_matrix_index else skel_root,
+                        warnings=warnings,
+                    )
+                    if model.material.material_id == rf.MAT_CLOTH:
+                        cloths.append((model, node))
+                    if (
+                        attach_by_matrix_index
+                        and not (
+                            mesh_data.bone_indices.size
+                            and np.any(mesh_data.bone_weights > 0.0)
+                        )
+                    ):
+                        bnode = bone_nodes_by_idx.get(int(material.matrix_index))
+                        if bnode is not None:
+                            skeleton.attach_rigid_to_bone(backend, node, bnode)
+
+                _store_collider(backend, node, material, scale, pivot_max)
+
+                if opts.get("build_materials", True):
+                    mat_textures = [
+                        (int(t), p) for t, p in getattr(material, "textures", [])
+                    ]
+                    pbr = rmv2_materials.build_material(
+                        backend=backend,
+                        name=name,
+                        textures=mat_textures,
+                        alpha_mode=settings.alpha_mode,
+                        texture_root=str(opts.get("texture_root", "")),
+                    )
+                    backend.assign_material(node, pbr)
+
+                stats["meshes"] += 1
+                stats["vertices"] += int(mesh_data.vertex_count)
+                stats["triangles"] += len(mesh_data.indices) // 3
+
+            _bind_cloths(backend, cloths, weighted)
+            for rope, rope_node in ropes:
+                _record_rope_attach_offsets(backend, rope_node, rope, lod.models)
+
+        scene_layout.show_only_most_detailed_lod(backend, lod_pairs)
+
+        if opts.get("create_attach_empties", False) and attach_points:
+            ap_group_name = f"{stem}_attach"
+            ap_group = backend.create_dummy(name=ap_group_name, parent=root, size=0.05)
+            backend.ensure_layer(ap_group_name, visible=True)
+            backend.add_node_to_layer(ap_group_name, ap_group)
+            for ap in attach_points:
+                ap_m4 = math3d.attach_matrix_game_to_max_mat4(ap.matrix, scale=scale)
+                pt = backend.create_point_helper(
+                    name=f"ap_{ap.name}", mat4=ap_m4, parent=ap_group, size=0.05
+                )
+                backend.add_node_to_layer(ap_group_name, pt)
+                metadata.write_bone_metadata(
+                    backend,
+                    pt,
+                    metadata.BoneMetadata(
+                        bone_index=int(ap.bone_index), original_name=ap.name
+                    ),
+                )
+
+    return root, stats, warnings
