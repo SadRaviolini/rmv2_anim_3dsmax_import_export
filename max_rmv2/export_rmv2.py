@@ -1,4 +1,4 @@
-"""Exporter: 3ds Max scene hierarchy / selection -> .rigid_model_v2 (v5-v8)."""
+"""Exporter: 3ds Max scene hierarchy / selection -> .rigid_model_v2 (v1-v3, v5-v8)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,14 @@ from .max_backend import MaxSceneBackend, get_default_backend
 
 _BONE_PATTERN = re.compile(r"^bone_(\d+)$")
 _ROPE_VERTEX_FORMAT = 11
+_SHOGUN2_WRITABLE_FORMATS = (
+    rf.VF_STATIC,
+    rf.VF_S2_STATIC_NO_UV2,
+    rf.VF_S2_STATIC_FLOAT,
+    rf.VF_S2_POSITION_UV,
+    rf.VF_S2_BOW_WAVE,
+    rf.VF_VEGETATION,
+)
 
 
 class ExportError(Exception):
@@ -336,8 +344,21 @@ def _resolve_vertex_format(
     obj_name: str,
     warnings: list[str],
     format_override: str | None = None,
+    version: int = 8,
 ) -> int:
     choice = format_override or settings.vertex_format
+    if int(version) in rf.SHOGUN2_VERSIONS:
+        if choice == "AUTO":
+            return rf.VF_S2_STATIC_NO_UV2
+        fmt = metadata.VERTEX_FORMAT_TO_INT.get(choice, rf.VF_S2_STATIC_NO_UV2)
+        if fmt not in _SHOGUN2_WRITABLE_FORMATS:
+            warnings.append(
+                f"{obj_name}: format {choice} is not supported in Shogun 2 RMV2 v{version}; "
+                "exporting as Shogun 2 Static"
+            )
+            return rf.VF_S2_STATIC_NO_UV2
+        return fmt
+
     if choice not in metadata.VERTEX_FORMAT_TO_INT:
         choice = "AUTO"
     if choice != "AUTO":
@@ -350,6 +371,61 @@ def _resolve_vertex_format(
             return rf.VF_STATIC
         return fmt
     return rf.VF_CINEMATIC if has_weights else rf.VF_STATIC
+
+
+def _shogun2_material_from_settings(
+    backend: MaxSceneBackend,
+    obj: Any,
+    settings: metadata.MeshSettings,
+    fmt: int,
+    version: int,
+    extra: dict[str, Any],
+    obj_name: str,
+) -> rf.Shogun2Material:
+    mid = (
+        int(settings.material_id_raw)
+        if settings.material_id == "OTHER"
+        else (
+            21
+            if settings.material_id == "AUTO"
+            else rf.MATERIAL_IDS.get(settings.material_id, 21)
+        )
+    )
+    clean_name = utils.strip_numeric_suffix(obj_name)
+    model_name = (settings.model_name or clean_name)[:31]
+    shader_name = settings.shader_name or "rigid_default"
+    tex_paths = [slot.path for slot in settings.textures]
+    bone_idx = skeleton.resolve_matrix_index(backend, obj, settings)
+
+    raw_hex = extra.get("s2_raw")
+    if raw_hex:
+        try:
+            raw_b = bytes.fromhex(str(raw_hex))
+            mat = rf.Shogun2Material.parse(raw_b, 0, mid, version, len(raw_b))
+            if version < 2 or mat._offsets.get("shader_name") is not None:
+                mat.vertex_format = fmt
+                mat.model_name = model_name
+                if version >= 2:
+                    mat.shader_name = shader_name
+                for i in range(min(len(mat.texture_paths), len(tex_paths))):
+                    mat.texture_paths[i] = tex_paths[i]
+                if mat.bone_index is not None:
+                    mat.bone_index = int(bone_idx)
+                return mat
+        except (ValueError, rf.RmvFormatError):
+            pass
+
+    mat = rf.Shogun2Material.build(
+        version=version,
+        material_id=mid,
+        model_name=model_name,
+        shader_name=shader_name,
+        texture_paths=tuple(tex_paths),
+        bone_index=bone_idx,
+        texture_slots=max(len(tex_paths), 2),
+    )
+    mat.vertex_format = fmt
+    return mat
 
 
 def _short_material_from_settings(
@@ -669,7 +745,11 @@ def _build_index_only_model(
         old_pivot = np.asarray(extra.get("index_only_pivot", (0, 0, 0)), dtype=np.float64)
     except (KeyError, ValueError, TypeError):
         return None
-    scale = float(options.get("global_scale", 1.0))
+    scale = math3d.resolve_export_scale(
+        backend,
+        float(options.get("global_scale", 1.0)),
+        bool(options.get("auto_unit_scale", True)),
+    )
     fmt = int(extra.get("index_only_vertex_format", -1))
     world_mat4 = backend.get_node_transform_mat4(obj)
     material = _material_from_settings(
@@ -700,7 +780,11 @@ def _build_rope_model(
         warnings.append(f"{backend.get_node_name(obj)}: invalid rope SplineShape; skipped")
         return None
     local_pos, _edges, world_mat4 = chain
-    scale = float(options.get("global_scale", 1.0))
+    scale = math3d.resolve_export_scale(
+        backend,
+        float(options.get("global_scale", 1.0)),
+        bool(options.get("auto_unit_scale", True)),
+    )
     extra = _extra_data(settings)
     original = None
     try:
@@ -831,37 +915,28 @@ def _follow_cloths(
             mat.trailing = rope.write()
 
 
-def build_model(
+def extract_mesh_arrays(
     backend: MaxSceneBackend,
     obj: Any,
-    options: dict[str, Any],
-    attach_points: list[rf.RmvAttachmentPoint],
-    attach_names: dict[str, int],
-    warnings: list[str],
+    scale: float,
+    *,
     decimate_ratio: float = 1.0,
-    vertex_format_override: str | None = None,
-) -> rf.RmvModel | None:
+    apply_modifiers: bool = True,
+    bone_local_space: bool = False,
+    include_world_translation: bool = False,
+    reference_bone_node: Any | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Extract snapshot, tangent frame, and transformed game-space loop arrays for `obj`."""
     obj_name = backend.get_node_name(obj)
-    settings = metadata.read_mesh_settings(backend, obj)
-    scale = float(options.get("global_scale", 1.0))
-
-    if backend.is_rope_node(obj):
-        return _build_rope_model(
-            backend, obj, settings, options, attach_points, warnings
-        )
-
-    if backend.get_mesh_vertex_count(obj) == 0:
-        model = _build_index_only_model(backend, obj, settings, options, attach_points)
-        if model is not None:
-            return model
-
     snap = backend.extract_mesh_snapshot(
         obj,
         decimate_ratio=decimate_ratio,
-        apply_modifiers=bool(options.get("apply_modifiers", True)),
+        apply_modifiers=apply_modifiers,
     )
     if snap is None:
-        warnings.append(f"{obj_name}: no exportable faces; skipped")
+        if warnings is not None:
+            warnings.append(f"{obj_name}: no exportable faces; skipped")
         return None
 
     positions = snap["positions"]
@@ -877,30 +952,46 @@ def build_model(
 
     if uv0 is None:
         uv0 = np.zeros((nl, 2), dtype=np.float32)
-        warnings.append(f"{obj_name}: no UV map; exporting zero UVs")
+        if warnings is not None:
+            warnings.append(f"{obj_name}: no UV map; exporting zero UVs")
     if colours is None:
         colours = np.zeros((nl, 4), dtype=np.float32)
         colours[:, 3] = 1.0
 
-    # Tangent frame in object space, then transformed through m3 so mirrored transforms preserve handedness
+    # Tangent frame in object space, transformed cleanly to preserve mirrored handedness
     tangents_obj, binormals_obj = math3d.compute_tangents_and_binormals(
         positions, uv0, normals, tri_loops, loop_vidx=loop_vidx
     )
 
-    m3 = world_mat4[:3, :3]
+    eval_mat = np.array(world_mat4, dtype=np.float64)
+    if bone_local_space:
+        bone_node = None
+        parent = backend.get_node_parent(obj)
+        if parent is not None and (
+            backend.is_bone_node(parent) or metadata.read_node_kind(backend, parent) == "BONE"
+        ):
+            bone_node = parent
+        elif reference_bone_node is not None:
+            bone_node = reference_bone_node
+        if bone_node is not None:
+            bone_world = backend.get_node_transform_mat4(bone_node)
+            eval_mat = np.linalg.inv(bone_world) @ eval_mat
+
+    m3 = eval_mat[:3, :3]
     det = float(np.linalg.det(m3))
     if abs(det) < 1e-12:
-        warnings.append(f"{obj_name}: degenerate (zero scale) transform; skipped")
+        if warnings is not None:
+            warnings.append(f"{obj_name}: degenerate (zero scale) transform; skipped")
         return None
     mirrored = det < 0.0
-    if mirrored:
+    if mirrored and warnings is not None:
         warnings.append(
             f"{obj_name}: negative scale (mirrored) transform; winding compensated automatically"
         )
 
     positions_rel = positions.astype(np.float64) @ m3.T
-    if _is_physics(settings):
-        positions_rel = positions_rel + world_mat4[:3, 3]
+    if include_world_translation or bone_local_space:
+        positions_rel = positions_rel + eval_mat[:3, 3]
     nmat = np.linalg.inv(m3).T
     normals_w = utils.normalize_rows(normals.astype(np.float64) @ nmat.T)
     tangents_w = utils.normalize_rows(
@@ -910,7 +1001,144 @@ def build_model(
         binormals_obj.astype(np.float64) @ m3.T, fallback=(0.0, 1.0, 0.0)
     )
 
-    # Resolve weights (live Skin modifier, else pending AppData slot 1)
+    return {
+        "obj_name": obj_name,
+        "world_mat4": world_mat4,
+        "eval_mat": eval_mat,
+        "mirrored": mirrored,
+        "nv": nv,
+        "nl": nl,
+        "loop_vidx": loop_vidx,
+        "tri_loops": tri_loops,
+        "positions_game": math3d.max_to_game_points(positions_rel) * float(scale),
+        "normals_g": math3d.max_to_game_points(normals_w),
+        "tangents_g": math3d.max_to_game_points(tangents_w),
+        "binormals_g": math3d.max_to_game_points(binormals_w),
+        "uv0_g": utils.flip_uv_v(uv0),
+        "uv1_g": (
+            utils.flip_uv_v(uv1)
+            if uv1 is not None
+            else np.zeros((nl, 2), dtype=np.float32)
+        ),
+        "colours": colours,
+    }
+
+
+def weld_loops(
+    loop_vidx: np.ndarray,
+    tri_loops: np.ndarray,
+    normals_g: np.ndarray,
+    tangents_g: np.ndarray,
+    binormals_g: np.ndarray,
+    uv0_g: np.ndarray,
+    uv1_g: np.ndarray,
+    colours: np.ndarray,
+    mirrored: bool,
+    *,
+    quantize_half_uv: bool = True,
+    max_vertices: int | None = 65536,
+    obj_name: str = "",
+) -> dict[str, Any]:
+    """Weld matching per-loop attributes into unique exported vertices and winding-flipped tris."""
+    nl = len(loop_vidx)
+    if quantize_half_uv:
+        n_q = _encode_dirs(normals_g)
+        uv0_q = uv0_g.astype(np.float16).view(np.uint16)
+        uv1_q = uv1_g.astype(np.float16).view(np.uint16)
+        col_q = np.clip(np.round(colours * 255.0), 0, 255).astype(np.uint8)
+        key_dtype = np.dtype(
+            [
+                ("vidx", ">i4"),
+                ("n", "u1", (3,)),
+                ("uv0", "<u2", (2,)),
+                ("uv1", "<u2", (2,)),
+                ("col", "u1", (4,)),
+            ]
+        )
+        keys = np.zeros(nl, dtype=key_dtype)
+        keys["vidx"] = loop_vidx
+        keys["n"] = n_q
+        keys["uv0"] = uv0_q
+        keys["uv1"] = uv1_q
+        keys["col"] = col_q
+    else:
+        n_f = np.asarray(normals_g, dtype=np.float32) + 0.0
+        uv0_f = np.asarray(uv0_g, dtype=np.float32) + 0.0
+        uv1_f = np.asarray(uv1_g, dtype=np.float32) + 0.0
+        col_f = np.asarray(colours, dtype=np.float32) + 0.0
+        key_dtype = np.dtype(
+            [
+                ("vidx", ">i4"),
+                ("n", "<f4", (3,)),
+                ("uv0", "<f4", (2,)),
+                ("uv1", "<f4", (2,)),
+                ("col", "<f4", (4,)),
+            ]
+        )
+        keys = np.zeros(nl, dtype=key_dtype)
+        keys["vidx"] = loop_vidx
+        keys["n"] = n_f
+        keys["uv0"] = uv0_f
+        keys["uv1"] = uv1_f
+        keys["col"] = col_f
+
+    raw_view = keys.view(f"V{key_dtype.itemsize}").ravel()
+    _, unique_idx, inverse = np.unique(raw_view, return_index=True, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    vcount = len(unique_idx)
+    if max_vertices is not None and vcount > max_vertices:
+        raise ExportError(
+            f"{obj_name}: {vcount} unique vertices after splitting "
+            f"(max {max_vertices} for 16-bit indices)"
+        )
+
+    src_vidx = loop_vidx[unique_idx]
+
+    def _averaged(values: np.ndarray, fallback: tuple[float, float, float]) -> np.ndarray:
+        out = np.zeros((vcount, 3), dtype=np.float64)
+        np.add.at(out, inverse, values)
+        normed = utils.normalize_rows(out, fallback=fallback)
+        return _decode_dirs(_encode_dirs(normed)) if quantize_half_uv else normed.astype(np.float32)
+
+    if quantize_half_uv:
+        normals_out = _decode_dirs(n_q[unique_idx])
+        uv0_out = uv0_q[unique_idx].view(np.float16).astype(np.float32)
+        uv1_out = uv1_q[unique_idx].view(np.float16).astype(np.float32)
+        colours_out = col_q[unique_idx].astype(np.float32) / 255.0
+    else:
+        normals_out = utils.normalize_rows(
+            np.asarray(normals_g, dtype=np.float64)[unique_idx]
+        ).astype(np.float32)
+        uv0_out = np.asarray(uv0_g, dtype=np.float32)[unique_idx]
+        uv1_out = np.asarray(uv1_g, dtype=np.float32)[unique_idx]
+        colours_out = np.asarray(colours, dtype=np.float32)[unique_idx]
+
+    tris = inverse[tri_loops.reshape(-1)].reshape(-1, 3)
+    if not mirrored:
+        tris = utils.reverse_winding(tris)
+
+    return {
+        "vcount": vcount,
+        "src_vidx": src_vidx,
+        "normals": normals_out,
+        "tangents": _averaged(tangents_g, (1.0, 0.0, 0.0)),
+        "binormals": _averaged(binormals_g, (0.0, 1.0, 0.0)),
+        "uv0": uv0_out,
+        "uv1": uv1_out,
+        "colours": colours_out,
+        "tris": tris,
+    }
+
+
+def resolve_bone_weights(
+    backend: MaxSceneBackend,
+    obj: Any,
+    settings: metadata.MeshSettings,
+    attach_names: dict[str, int],
+    nv: int,
+    warnings: list[str],
+) -> tuple[bool, list[list[tuple[int, float]]] | None, dict[int, int]]:
+    """Resolve `(has_weights, per_vert, bone_map)` from Skin modifier or pending weights."""
     bone_order, skin_bones, per_vert = _resolve_bone_order(
         backend, obj, settings, attach_names
     )
@@ -948,9 +1176,86 @@ def build_model(
                     if 0 <= int(bi) <= 255
                 }
                 has_weights = bool(bone_map)
+    return has_weights, per_vert, bone_map
+
+
+def _reference_bone_for_mesh(
+    backend: MaxSceneBackend,
+    obj: Any,
+    settings: metadata.MeshSettings,
+) -> Any | None:
+    matrix_idx = skeleton.resolve_matrix_index(backend, obj, settings)
+    if matrix_idx < 0:
+        return None
+    root = scene_layout.find_root_of(backend, obj)
+    skel = (
+        skeleton.find_skeleton_under_root(backend, root)
+        if root is not None
+        else skeleton.find_context_skeleton(backend)
+    )
+    if skel is None:
+        return None
+    return skeleton.bone_nodes_by_index(backend, skel).get(matrix_idx)
+
+
+def build_model(
+    backend: MaxSceneBackend,
+    obj: Any,
+    options: dict[str, Any],
+    attach_points: list[rf.RmvAttachmentPoint],
+    attach_names: dict[str, int],
+    warnings: list[str],
+    decimate_ratio: float = 1.0,
+    vertex_format_override: str | None = None,
+) -> rf.RmvModel | None:
+    obj_name = backend.get_node_name(obj)
+    settings = metadata.read_mesh_settings(backend, obj)
+    scale = math3d.resolve_export_scale(
+        backend,
+        float(options.get("global_scale", 1.0)),
+        bool(options.get("auto_unit_scale", True)),
+    )
+    version = int(options.get("version", 8))
+    is_shogun2 = version in rf.SHOGUN2_VERSIONS
+
+    if not is_shogun2 and backend.is_rope_node(obj):
+        return _build_rope_model(
+            backend, obj, settings, options, attach_points, warnings
+        )
+
+    if not is_shogun2 and backend.get_mesh_vertex_count(obj) == 0:
+        model = _build_index_only_model(backend, obj, settings, options, attach_points)
+        if model is not None:
+            return model
+
+    ref_bone = _reference_bone_for_mesh(backend, obj, settings) if is_shogun2 else None
+    is_bone_attached = is_shogun2 and (
+        skeleton.is_rigid_bone_parented(backend, obj) or ref_bone is not None
+    )
+    extracted = extract_mesh_arrays(
+        backend,
+        obj,
+        scale,
+        decimate_ratio=decimate_ratio,
+        apply_modifiers=bool(options.get("apply_modifiers", True)),
+        bone_local_space=is_bone_attached,
+        include_world_translation=(True if is_shogun2 else _is_physics(settings)),
+        reference_bone_node=ref_bone,
+        warnings=warnings,
+    )
+    if extracted is None:
+        return None
+
+    world_mat4 = extracted["world_mat4"]
+    nv = int(extracted["nv"])
+    has_weights, per_vert, bone_map = resolve_bone_weights(
+        backend, obj, settings, attach_names, nv, warnings
+    )
+    if is_shogun2:
+        has_weights = False
 
     fmt = _resolve_vertex_format(
-        settings, has_weights, obj_name, warnings, vertex_format_override
+        settings, has_weights, obj_name, warnings, vertex_format_override, version=version
     )
     k = {rf.VF_WEIGHTED: 2, rf.VF_CINEMATIC: 4}.get(fmt, 0)
     if k and per_vert is not None:
@@ -961,59 +1266,31 @@ def build_model(
         vert_bone_idx = np.zeros((nv, 0), dtype=np.uint8)
         vert_bone_wgt = np.zeros((nv, 0), dtype=np.float32)
 
-    pos_game = math3d.max_to_game_points(positions_rel) * scale
-    normals_g = math3d.max_to_game_points(normals_w)
-    tangents_g = math3d.max_to_game_points(tangents_w)
-    binormals_g = math3d.max_to_game_points(binormals_w)
-    uv0_g = utils.flip_uv_v(uv0)
-    uv1_g = utils.flip_uv_v(uv1) if uv1 is not None else np.zeros((nl, 2), dtype=np.float32)
-
-    n_q = _encode_dirs(normals_g)
-    uv0_q = uv0_g.astype(np.float16).view(np.uint16)
-    uv1_q = uv1_g.astype(np.float16).view(np.uint16)
-    col_q = np.clip(np.round(colours * 255.0), 0, 255).astype(np.uint8)
-
-    key_dtype = np.dtype(
-        [
-            ("vidx", ">i4"),
-            ("n", "u1", (3,)),
-            ("uv0", "<u2", (2,)),
-            ("uv1", "<u2", (2,)),
-            ("col", "u1", (4,)),
-        ]
+    welded = weld_loops(
+        extracted["loop_vidx"],
+        extracted["tri_loops"],
+        extracted["normals_g"],
+        extracted["tangents_g"],
+        extracted["binormals_g"],
+        extracted["uv0_g"],
+        extracted["uv1_g"],
+        extracted["colours"],
+        extracted["mirrored"],
+        quantize_half_uv=True,
+        max_vertices=65536,
+        obj_name=obj_name,
     )
-    keys = np.zeros(nl, dtype=key_dtype)
-    keys["vidx"] = loop_vidx
-    keys["n"] = n_q
-    keys["uv0"] = uv0_q
-    keys["uv1"] = uv1_q
-    keys["col"] = col_q
+    vcount = welded["vcount"]
+    src_vidx = welded["src_vidx"]
 
-    raw_view = keys.view(f"V{key_dtype.itemsize}").ravel()
-    _, unique_idx, inverse = np.unique(raw_view, return_index=True, return_inverse=True)
-    inverse = inverse.reshape(-1)
-    vcount = len(unique_idx)
-    if vcount > 65536:
-        raise ExportError(
-            f"{obj_name}: {vcount} unique vertices after splitting (max 65536 for 16-bit indices)"
-        )
-
-    src_vidx = loop_vidx[unique_idx]
     mesh = rf.RmvMeshData.empty(vcount, k)
-    mesh.positions = pos_game[src_vidx]
-    mesh.normals = _decode_dirs(n_q[unique_idx])
-
-    def _averaged(values: np.ndarray, fallback: tuple[float, float, float]) -> np.ndarray:
-        out = np.zeros((vcount, 3), dtype=np.float64)
-        np.add.at(out, inverse, values)
-        normed = utils.normalize_rows(out, fallback=fallback)
-        return _decode_dirs(_encode_dirs(normed))
-
-    mesh.tangents = _averaged(tangents_g, (1.0, 0.0, 0.0))
-    mesh.binormals = _averaged(binormals_g, (0.0, 1.0, 0.0))
-    mesh.uv0 = uv0_q[unique_idx].view(np.float16).astype(np.float32)
-    mesh.uv1 = uv1_q[unique_idx].view(np.float16).astype(np.float32)
-    mesh.colours = col_q[unique_idx].astype(np.float32) / 255.0
+    mesh.positions = extracted["positions_game"][src_vidx]
+    mesh.normals = welded["normals"]
+    mesh.tangents = welded["tangents"]
+    mesh.binormals = welded["binormals"]
+    mesh.uv0 = welded["uv0"]
+    mesh.uv1 = welded["uv1"]
+    mesh.colours = welded["colours"]
 
     layout = rf.extra_channels(fmt)
     if layout:
@@ -1024,10 +1301,15 @@ def build_model(
         mesh.bone_indices = vert_bone_idx[src_vidx]
         mesh.bone_weights = vert_bone_wgt[src_vidx]
 
-    tris = inverse[tri_loops.reshape(-1)].reshape(-1, 3)
-    if not mirrored:
-        tris = utils.reverse_winding(tris)
-    mesh.indices = tris.ravel().astype(np.uint16)
+    mesh.indices = welded["tris"].ravel().astype(np.uint16)
+
+    if is_shogun2:
+        material = _shogun2_material_from_settings(
+            backend, obj, settings, fmt, version, _extra_data(settings), obj_name
+        )
+        model = _assemble_model(settings, material, mesh)
+        model.shader_name = material.shader_name
+        return model
 
     material = _material_from_settings(
         backend, obj, settings, fmt, scale, attach_points, options, world_mat4
@@ -1060,8 +1342,8 @@ def _export_lods(
     version = int(default_ver if raw_ver is None else raw_ver)
     if version not in metadata.RMV2_VERSIONS:
         raise ExportError(
-            f"Unsupported .rigid_model_v2 export version {version}; "
-            "Phase 1 supports versions 5-8."
+            f"Unsupported .rigid_model_v2 export version {version} "
+            f"(supported: {metadata.RMV2_VERSIONS})."
         )
 
     skeleton_name = str(options.get("skeleton_name", ""))

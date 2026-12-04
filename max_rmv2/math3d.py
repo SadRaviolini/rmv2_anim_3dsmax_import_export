@@ -29,11 +29,100 @@ row4 is the translation column `M_col[:3, 3]`.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from tw_formats import utils
 
 GAME_TO_MAX_M3 = utils.GAME_TO_ZUP_M3.astype(np.float64)
+
+SYSTEM_UNIT_TO_METERS: dict[str, float] = {
+    "inches": 0.0254,
+    "feet": 0.3048,
+    "miles": 1609.344,
+    "millimeters": 0.001,
+    "centimeters": 0.01,
+    "meters": 1.0,
+    "kilometers": 1000.0,
+}
+
+_UNIT_ALIASES: dict[str, str] = {
+    "inch": "inches",
+    "in": "inches",
+    "foot": "feet",
+    "ft": "feet",
+    "mile": "miles",
+    "mi": "miles",
+    "millimeter": "millimeters",
+    "millimetres": "millimeters",
+    "millimetre": "millimeters",
+    "mm": "millimeters",
+    "centimeter": "centimeters",
+    "centimetres": "centimeters",
+    "centimetre": "centimeters",
+    "cm": "centimeters",
+    "meter": "meters",
+    "metres": "meters",
+    "metre": "meters",
+    "m": "meters",
+    "kilometer": "kilometers",
+    "kilometres": "kilometers",
+    "kilometre": "kilometers",
+    "km": "kilometers",
+}
+
+
+def _normalize_unit_type(unit_type: str) -> str:
+    norm = str(unit_type).strip().lstrip("#").lower()
+    return _UNIT_ALIASES.get(norm, norm)
+
+
+def unit_to_meters_factor(unit_type: str = "meters", unit_scale: float = 1.0) -> float:
+    """Return game metres per 1 3ds Max system unit."""
+    norm = _normalize_unit_type(unit_type)
+    if norm not in SYSTEM_UNIT_TO_METERS:
+        raise ValueError(f"Unsupported 3ds Max system unit type: {unit_type!r}")
+    scale = float(unit_scale)
+    if scale <= 0.0:
+        raise ValueError(f"3ds Max system unit scale must be positive, got {unit_scale!r}")
+    return SYSTEM_UNIT_TO_METERS[norm] * scale
+
+
+def meters_to_unit_factor(unit_type: str = "meters", unit_scale: float = 1.0) -> float:
+    """Return 3ds Max system units per 1 game metre."""
+    return 1.0 / unit_to_meters_factor(unit_type, unit_scale)
+
+
+def resolve_import_scale(
+    backend: Any,
+    global_scale: float = 1.0,
+    auto_unit_scale: bool = True,
+) -> float:
+    """Resolve effective game-metres -> scene-units multiplier for import."""
+    factor = 1.0
+    if auto_unit_scale and backend is not None and hasattr(backend, "get_meters_to_scene_units"):
+        factor = float(backend.get_meters_to_scene_units())
+    return float(global_scale) * factor
+
+
+def resolve_export_scale(
+    backend: Any,
+    global_scale: float = 1.0,
+    auto_unit_scale: bool = True,
+) -> float:
+    """Resolve effective scene-units -> game-metres multiplier for export."""
+    factor = 1.0
+    if auto_unit_scale and backend is not None and hasattr(backend, "get_scene_units_to_meters"):
+        factor = float(backend.get_scene_units_to_meters())
+    return float(global_scale) * factor
+
+
+def format_system_unit_summary(unit_type: str, unit_scale: float = 1.0) -> str:
+    """Human-readable summary of active 3ds Max system units and metric conversion."""
+    norm = _normalize_unit_type(unit_type)
+    factor = meters_to_unit_factor(norm, unit_scale)
+    return f"1 Unit = {float(unit_scale):g} {norm.capitalize()} (1 m = {factor:.6g} units)"
 
 
 def game_to_max_points(arr: np.ndarray) -> np.ndarray:

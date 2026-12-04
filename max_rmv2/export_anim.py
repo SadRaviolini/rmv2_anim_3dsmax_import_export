@@ -1,4 +1,4 @@
-"""Exporter: 3ds Max bone hierarchy & animation -> .anim (v4-v8)."""
+"""Exporter: 3ds Max bone hierarchy & animation -> .anim (v0, v1, v4-v8)."""
 
 from __future__ import annotations
 
@@ -109,12 +109,15 @@ def build_anim(
     version = int(default_ver if raw_ver is None else raw_ver)
     if version not in metadata.ANIM_VERSIONS:
         raise AnimExportError(
-            f"Unsupported .anim export version {version}; "
-            "Phase 1 supports versions 4-8."
+            f"Unsupported .anim export version {version} (supported: {metadata.ANIM_VERSIONS})."
         )
 
     mode = str(options.get("mode", "ANIMATION"))
-    scale = float(options.get("global_scale", 1.0))
+    scale = math3d.resolve_export_scale(
+        backend,
+        float(options.get("global_scale", 1.0)),
+        bool(options.get("auto_unit_scale", True)),
+    )
 
     skeleton_name = (
         str(options.get("skeleton_name", ""))

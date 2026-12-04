@@ -312,6 +312,22 @@ class MaxSceneBackend(ABC):
     def assign_material(self, mesh_node: Any, material: Any) -> None:
         """Assign material to mesh node."""
 
+    # --- Scene units --------------------------------------------------------
+
+    @abstractmethod
+    def get_system_unit_info(self) -> tuple[str, float]:
+        """Return `(unit_type, unit_scale)` matching 3ds Max `units.SystemType` / `SystemScale`."""
+
+    def get_meters_to_scene_units(self) -> float:
+        """Return how many scene units correspond to 1 game metre."""
+        unit_type, unit_scale = self.get_system_unit_info()
+        return math3d.meters_to_unit_factor(unit_type, unit_scale)
+
+    def get_scene_units_to_meters(self) -> float:
+        """Return how many game metres correspond to 1 scene unit."""
+        unit_type, unit_scale = self.get_system_unit_info()
+        return math3d.unit_to_meters_factor(unit_type, unit_scale)
+
 
 class LiveMaxBackend(MaxSceneBackend):
     """Production backend driving Autodesk 3ds Max 2026 via `pymxs`."""
@@ -1036,6 +1052,19 @@ class LiveMaxBackend(MaxSceneBackend):
 
     def assign_material(self, mesh_node: Any, material: Any) -> None:
         mesh_node.material = material
+
+    def get_system_unit_info(self) -> tuple[str, float]:
+        rt = self._rt
+        try:
+            raw_type = str(rt.units.SystemType).strip().lstrip("#").lower()
+            raw_scale = float(rt.units.SystemScale)
+            if raw_scale <= 0.0:
+                raw_scale = 1.0
+            math3d.unit_to_meters_factor(raw_type, raw_scale)
+            return raw_type, raw_scale
+        except (RuntimeError, AttributeError, ValueError, TypeError) as exc:
+            _LOG.debug("Failed to query 3ds Max system units (%s); defaulting to meters", exc)
+            return "meters", 1.0
 
 
 def get_default_backend() -> LiveMaxBackend:

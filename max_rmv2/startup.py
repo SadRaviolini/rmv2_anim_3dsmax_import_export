@@ -12,13 +12,34 @@ try:
 except ImportError:  # pragma: no cover - PySide6 ships shiboken6
     shiboken6 = None  # type: ignore[assignment]
 
-from . import export_anim, export_rmv2, import_anim, import_rmv2
+from . import (
+    export_anim,
+    export_arm,
+    export_rma,
+    export_rmv2,
+    export_vmpf,
+    export_vwm,
+    import_anim,
+    import_arm,
+    import_rma,
+    import_rmv2,
+    import_vmpf,
+    import_vwm,
+)
 from .max_backend import MaxSceneBackend, get_default_backend
 from .ui.dialogs import (
     ExportAnimDialog,
+    ExportArmDialog,
+    ExportRmaDialog,
     ExportRmv2Dialog,
+    ExportVmpfDialog,
+    ExportVwmDialog,
     ImportAnimDialog,
+    ImportArmDialog,
+    ImportRmaDialog,
     ImportRmv2Dialog,
+    ImportVmpfDialog,
+    ImportVwmDialog,
     check_runtime_dependencies,
 )
 from .ui.main_panel import TotalWarDockWidget
@@ -56,14 +77,23 @@ def _default_qsettings() -> QtCore.QSettings:
     return QtCore.QSettings("SadRaviolini", "TotalWarRMV2Max2026")
 
 
-def _read_defaults(qsettings: QtCore.QSettings | None = None) -> tuple[float, str]:
+def _read_defaults(
+    qsettings: QtCore.QSettings | None = None,
+) -> tuple[float, str, bool]:
     qs = qsettings or _default_qsettings()
     try:
         scale = float(qs.value("default_scale", 1.0))
     except (TypeError, ValueError):
         scale = 1.0
     tex_root = str(qs.value("texture_root", "") or "")
-    return scale, tex_root
+    raw_auto = qs.value("auto_unit_scale", True)
+    if isinstance(raw_auto, bool):
+        auto_units = raw_auto
+    elif isinstance(raw_auto, str):
+        auto_units = raw_auto.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        auto_units = bool(raw_auto)
+    return scale, tex_root, auto_units
 
 
 def _register_selection_callback() -> None:
@@ -153,9 +183,13 @@ def run_import_rmv2(
     """Open the Import `.rigid_model_v2` dialog and run the importer if accepted."""
     active_backend = backend or get_default_backend()
     host = parent if parent is not None else _get_max_main_window()
-    scale, tex_root = _read_defaults()
+    scale, tex_root, auto_units = _read_defaults()
     dlg = ImportRmv2Dialog(
-        host, default_scale=scale, default_texture_root=tex_root
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+        default_texture_root=tex_root,
     )
     if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
         return None
@@ -171,8 +205,13 @@ def run_export_rmv2(
     """Open the Export `.rigid_model_v2` dialog and run the exporter if accepted."""
     active_backend = backend or get_default_backend()
     host = parent if parent is not None else _get_max_main_window()
-    scale, _ = _read_defaults()
-    dlg = ExportRmv2Dialog(host, default_scale=scale)
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportRmv2Dialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
     if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
         return None
     return export_rmv2.export_file(active_backend, dlg.filepath(), dlg.get_options())
@@ -185,8 +224,13 @@ def run_import_anim(
     """Open the Import `.anim` dialog and run the importer if accepted."""
     active_backend = backend or get_default_backend()
     host = parent if parent is not None else _get_max_main_window()
-    scale, _ = _read_defaults()
-    dlg = ImportAnimDialog(host, default_scale=scale)
+    scale, _, auto_units = _read_defaults()
+    dlg = ImportAnimDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
     if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
         return None
     result = import_anim.import_file(active_backend, dlg.filepath(), dlg.get_options())
@@ -201,8 +245,207 @@ def run_export_anim(
     """Open the Export `.anim` dialog and run the exporter if accepted."""
     active_backend = backend or get_default_backend()
     host = parent if parent is not None else _get_max_main_window()
-    scale, _ = _read_defaults()
-    dlg = ExportAnimDialog(host, backend=active_backend, default_scale=scale)
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportAnimDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
     if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
         return None
     return export_anim.export_file(active_backend, dlg.filepath(), dlg.get_options())
+
+
+def run_import_arm(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[Any, dict[str, Any], list[str]] | None:
+    """Open the Import `.animatable_rigid_model` / `.rigid_model` dialog and import."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, tex_root, auto_units = _read_defaults()
+    dlg = ImportArmDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+        default_texture_root=tex_root,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    result = import_arm.import_file(active_backend, dlg.filepath(), dlg.get_options())
+    _notify_selection_changed()
+    return result
+
+
+def run_export_arm(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Open the Export `.animatable_rigid_model` / `.rigid_model` dialog and export."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportArmDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    return export_arm.export_file(active_backend, dlg.filepath(), dlg.get_options())
+
+
+def run_import_vmpf(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[Any, dict[str, Any], list[str]] | None:
+    """Open the Import `.variant_part_mesh` dialog and import."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, _, auto_units = _read_defaults()
+    dlg = ImportVmpfDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    result = import_vmpf.import_file(active_backend, dlg.filepath(), dlg.get_options())
+    _notify_selection_changed()
+    return result
+
+
+def run_export_vmpf(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Open the Export `.variant_part_mesh` dialog and export."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportVmpfDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    return export_vmpf.export_file(active_backend, dlg.filepath(), dlg.get_options())
+
+
+def run_import_vwm(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[Any, dict[str, Any], list[str]] | None:
+    """Open the Import `.variant_weighted_mesh` dialog and import."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, tex_root, auto_units = _read_defaults()
+    dlg = ImportVwmDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+        default_texture_root=tex_root,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    result = import_vwm.import_file(active_backend, dlg.filepath(), dlg.get_options())
+    _notify_selection_changed()
+    return result
+
+
+def run_export_vwm(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Open the Export `.variant_weighted_mesh` dialog and export."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportVwmDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    return export_vwm.export_file(active_backend, dlg.filepath(), dlg.get_options())
+
+
+def run_import_rma(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[Any, dict[str, Any], list[str]] | None:
+    """Open the Import `.rigid_model_animation` dialog and import."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, tex_root, auto_units = _read_defaults()
+    dlg = ImportRmaDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+        default_texture_root=tex_root,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    result = import_rma.import_file(active_backend, dlg.filepath(), dlg.get_options())
+    _notify_selection_changed()
+    return result
+
+
+def run_export_rma(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Open the Export `.rigid_model_animation` dialog and export."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportRmaDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    return export_rma.export_file(active_backend, dlg.filepath(), dlg.get_options())
+
+
+def run_batch_export_rmv2(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> list[tuple[str, dict[str, Any] | None, list[str]]] | None:
+    """Prompt for an output folder and batch export every RMV2 Root in the scene."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    directory = QtWidgets.QFileDialog.getExistingDirectory(
+        host, "Select Output Directory for Batch Export"
+    )
+    if not directory:
+        return None
+    scale, _, auto_units = _read_defaults()
+    results, _warnings = export_rmv2.export_batch(
+        active_backend,
+        directory,
+        {"global_scale": scale, "auto_unit_scale": auto_units},
+    )
+    return results
+
+
+open_import_arm = run_import_arm
+open_export_arm = run_export_arm
+open_import_vmpf = run_import_vmpf
+open_export_vmpf = run_export_vmpf
+open_import_vwm = run_import_vwm
+open_export_vwm = run_export_vwm
+open_import_rma = run_import_rma
+open_export_rma = run_export_rma

@@ -9,6 +9,8 @@ from . import metadata
 from .max_backend import MaxSceneBackend
 
 LOD_NAME_PATTERN = re.compile(r"lod\s*_?(\d+)", re.IGNORECASE)
+LOD_SUFFIX = re.compile(r"_lod\d+$", re.IGNORECASE)
+_VARIANT_SUFFIX = re.compile(r"[\s_.]*\d+$")
 
 
 def new_root(
@@ -16,9 +18,10 @@ def new_root(
     name: str,
     skeleton_name: str = "",
     version: int = 8,
+    scale: float = 1.0,
 ) -> Any:
     """Create a root Dummy helper node for one .rigid_model_v2 model."""
-    node = backend.create_dummy(name=name, size=0.15)
+    node = backend.create_dummy(name=name, size=0.15 * float(scale))
     settings = metadata.RootSettings(
         is_rmv2_root=True,
         version=int(version),
@@ -38,9 +41,10 @@ def new_lod(
     camera_distance: float = 100.0,
     quality_level: int = 0,
     lod_values_set: bool = True,
+    scale: float = 1.0,
 ) -> Any:
     """Create a LOD Dummy helper parented under `root` and assigned to its own layer."""
-    node = backend.create_dummy(name=name, parent=root, size=0.1)
+    node = backend.create_dummy(name=name, parent=root, size=0.1 * float(scale))
     settings = metadata.LodSettings(
         is_rmv2_lod=True,
         lod_level=int(level),
@@ -190,3 +194,58 @@ def adopt_skeleton(backend: MaxSceneBackend, root: Any, skeleton_root: Any) -> N
     if backend.get_node_parent(skeleton_root) is not root:
         backend.set_node_parent(skeleton_root, root, keep_world=True)
     backend.add_node_to_layer(backend.get_node_name(root), skeleton_root)
+
+
+def find_root_by_name(backend: MaxSceneBackend, name: str) -> Any | None:
+    """Return an existing RMV2/legacy root node whose name matches `name` (case-insensitive)."""
+    target = name.strip().lower()
+    if not target:
+        return None
+    for root in find_all_roots(backend):
+        if backend.get_node_name(root).strip().lower() == target:
+            return root
+    return None
+
+
+def find_or_new_lod(
+    backend: MaxSceneBackend,
+    root: Any,
+    name: str,
+    level: int,
+    camera_distance: float = 100.0,
+    quality_level: int = 0,
+    lod_values_set: bool = True,
+    scale: float = 1.0,
+) -> Any:
+    """Reuse an existing LOD child under `root` at `level` or `name`, or create a new one."""
+    target_name = name.strip().lower()
+    for existing_level, lod_node in lod_children(backend, root, include_empty=True):
+        if existing_level == int(level) or (
+            target_name and backend.get_node_name(lod_node).strip().lower() == target_name
+        ):
+            return lod_node
+    return new_lod(
+        backend,
+        root,
+        name,
+        level=level,
+        camera_distance=camera_distance,
+        quality_level=quality_level,
+        lod_values_set=lod_values_set,
+        scale=scale,
+    )
+
+
+def show_only_first(backend: MaxSceneBackend, nodes: list[Any]) -> None:
+    """For variant parts sharing a stem (e.g. `torso_01`, `torso_02`), show only the first."""
+    groups: dict[str, list[Any]] = {}
+    for node in nodes:
+        raw = backend.get_node_name(node)
+        no_lod = LOD_SUFFIX.sub("", raw)
+        stem = _VARIANT_SUFFIX.sub("", no_lod).lower() or no_lod.lower()
+        groups.setdefault(stem, []).append(node)
+    for group in groups.values():
+        group.sort(key=lambda n: backend.get_node_name(n))
+        for idx, node in enumerate(group):
+            backend.set_node_hidden(node, idx > 0)
+

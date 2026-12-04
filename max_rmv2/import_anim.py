@@ -1,4 +1,4 @@
-"""Importer: .anim (v4-v8) -> 3ds Max bone hierarchy and animation keys."""
+"""Importer: .anim (v0, v1, v4-v8) -> 3ds Max bone hierarchy and animation keys."""
 
 from __future__ import annotations
 
@@ -176,16 +176,16 @@ def build_skeleton(
         if kids:
             dists = [float(np.linalg.norm(heads[c] - heads[i])) for c in kids]
             max_d = max(dists)
-            if max_d > 1e-4:
+            if max_d > 1e-4 * scale:
                 lengths[i] = max_d
     for i, bone in enumerate(bones):
         if not children_of[i] and 0 <= bone.parent < len(bones) and bone.parent != i:
-            lengths[i] = max(lengths[bone.parent] * 0.55, 1e-3)
+            lengths[i] = max(lengths[bone.parent] * 0.55, 1e-3 * scale)
 
     layer_name = backend.get_node_name(parent_root) if parent_root is not None else name
     backend.ensure_layer(layer_name, visible=True)
 
-    skel_root = backend.create_dummy(name=name, parent=parent_root, size=0.1)
+    skel_root = backend.create_dummy(name=name, parent=parent_root, size=0.1 * scale)
     backend.add_node_to_layer(layer_name, skel_root)
     skel_world = backend.get_node_transform_mat4(skel_root)
     world = [skel_world @ m for m in world]
@@ -412,42 +412,40 @@ def attach_meshes_to_skeleton(
     return attached, skinned
 
 
-def import_file(
+def import_anim_data(
     backend: MaxSceneBackend | None,
-    filepath: str,
+    anim: af.AnimFile,
+    stem: str,
     options: dict[str, Any] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
-    """Import one `.anim` (v4-8) file into 3ds Max. Returns `(skeleton_root, stats, warnings)`."""
+    """Import an already-loaded `AnimFile` into 3ds Max. Returns `(skeleton_root, stats, warnings)`."""
     if backend is None:
         backend = get_default_backend()
     opts = dict(options or {})
-    warnings: list[str] = []
-
-    with open(filepath, "rb") as handle:
-        data = handle.read()
-    try:
-        anim = af.load(data)
-    except af.AnimFormatError as exc:
-        raise AnimImportError(str(exc)) from exc
+    warn_list = warnings if warnings is not None else []
 
     if anim.version not in metadata.ANIM_VERSIONS:
         raise AnimImportError(
-            f"Unsupported .anim version {anim.version}; "
-            "Phase 1 supports versions 4-8 (legacy Shogun 2 v0-1 will be added in Phase 2)."
+            f"Unsupported .anim version {anim.version} (supported: {metadata.ANIM_VERSIONS})."
         )
 
     resolved = af.resolve_all(anim)
     num_frames = len(resolved.translations)
-    scale = float(opts.get("global_scale", 1.0))
-    stem = os.path.splitext(os.path.basename(filepath))[0]
+    scale = math3d.resolve_import_scale(
+        backend,
+        float(opts.get("global_scale", 1.0)),
+        bool(opts.get("auto_unit_scale", True)),
+    )
     is_building = anim.skeleton_name.strip().lower() == "building"
+    is_shogun2 = anim.version in (af.SHOGUN2_VERSION, af.SHOGUN2_NO_HEADER_VERSION)
 
     root_node, meshes, skel_root = _find_target(backend)
     mode = opts.get("mode")
     if mode is None:
         mode = (
             "SKELETON"
-            if (is_building or _looks_like_bindpose(resolved))
+            if (is_building or _looks_like_bindpose(resolved) or (is_shogun2 and skel_root is None))
             else "ANIMATION"
         )
 
@@ -467,7 +465,7 @@ def import_file(
                 )
             skel_name = stem if is_building else (anim.skeleton_name or stem)
             skel_root = build_skeleton(
-                backend, anim, resolved, skel_name, scale, warnings, parent_root=root_node
+                backend, anim, resolved, skel_name, scale, warn_list, parent_root=root_node
             )
             created = True
         elif skel_root is None:
@@ -495,15 +493,16 @@ def import_file(
         key_frames = (
             not created
             or is_building
+            or (is_shogun2 and num_frames > 1)
             or (num_frames > 1 and bool(opts.get("import_animation", False)))
         )
         if key_frames:
-            keyed = apply_animation(backend, skel_root, anim, resolved, scale, warnings)
+            keyed = apply_animation(backend, skel_root, anim, resolved, scale, warn_list)
 
         attached = skinned = 0
         if opts.get("attach_meshes", True):
             attached, skinned = attach_meshes_to_skeleton(
-                backend, meshes, skel_root, warnings
+                backend, meshes, skel_root, warn_list
             )
 
         backend.set_selection([skel_root])
@@ -517,4 +516,26 @@ def import_file(
         "created_skeleton": created,
         "skeleton_name": anim.skeleton_name,
     }
-    return skel_root, stats, warnings
+    return skel_root, stats, warn_list
+
+
+def import_file(
+    backend: MaxSceneBackend | None,
+    filepath: str,
+    options: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any], list[str]]:
+    """Import one `.anim` (v0, v1, v4-v8) file into 3ds Max. Returns `(skeleton_root, stats, warnings)`."""
+    if backend is None:
+        backend = get_default_backend()
+    opts = dict(options or {})
+    warnings: list[str] = []
+
+    with open(filepath, "rb") as handle:
+        data = handle.read()
+    try:
+        anim = af.load(data)
+    except af.AnimFormatError as exc:
+        raise AnimImportError(str(exc)) from exc
+
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    return import_anim_data(backend, anim, stem, opts, warnings)

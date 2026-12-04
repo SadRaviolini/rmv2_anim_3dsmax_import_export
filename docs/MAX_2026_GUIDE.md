@@ -1,9 +1,23 @@
-# Total War RMV2 & Anim Tools for Autodesk 3ds Max 2026
+# Total War RMV2, Pre-Rome 2 & Anim Tools for Autodesk 3ds Max 2026
 
-A Python / PySide6 / NumPy plugin for Autodesk **3ds Max 2025 / 2026** that imports and exports Total War `.rigid_model_v2` (versions 5–8) models and `.anim` (versions 4–8) skeletons and animation clips.
+A Python / PySide6 / NumPy plugin for Autodesk **3ds Max 2025 / 2026** that imports and exports Total War models, unit parts, and animations from **Empire** through **Warhammer III**:
 
-> **Scope (Phase 1)**  
-> This release targets modern Total War `.rigid_model_v2` (v5–v8: Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh) and `.anim` (v4–v8). Legacy Shogun 2 / Empire / Napoleon formats will follow in Phase 2.
+- **`.rigid_model_v2`**: versions `v1–v3` (Shogun 2 / Rome II 3D UI) and `v5–v8` (Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh)
+- **`.anim`**: versions `v0` (headerless Shogun 2 / Empire / Napoleon), `v1` (Shogun 2 / Empire / Napoleon), and `v4–v8` (Rome II through Warhammer III)
+- **`.animatable_rigid_model` & `.rigid_model`** (`v0–v5`): Empire, Napoleon, and Shogun 2 rigid props & jointed siege/ship assemblies
+- **`.variant_part_mesh`** (`v0, v2, v3`): Shogun 2 skinned unit parts, rigid LODs, and named prop libraries
+- **`.variant_weighted_mesh`** (`v0, v1`): Empire and Napoleon multi-influence unit parts (with companion `_lodN` discovery/merging, variant hiding, and rigid ARM attachments)
+- **`.rigid_model_animation`**: combined ARM meshes plus embedded headerless `.anim` clip
+
+---
+
+## Automatic Unit Scale Conversion (Metres <-> 3ds Max System Units)
+
+Total War binary formats store positions and animation translations in **metres**. Because 3ds Max defaults to **Inches** (`1 m = 39.37007874... inches`), every importer, exporter, dialog, and panel now supports **Auto-convert Units (Metres <-> 3ds Max System Units)** (enabled by default and saved via `QSettings`):
+
+- Queries `units.SystemType` and `units.SystemScale` (`Inches`, `Feet`, `Miles`, `Millimeters`, `Centimeters`, `Meters`, `Kilometers`) automatically on import and export.
+- Scales helper sizes (`Dummy` roots/LODs/skeletons and `Point` attachment helpers) proportionally so viewport gizmos stay sensibly sized regardless of scene units.
+- Stacking **Global Scale** (`1.0` default) lets you add an extra manual multiplier on top of unit conversion, or uncheck **Auto-convert Units** for raw `1:1` metre units.
 
 ---
 
@@ -49,33 +63,22 @@ Restart 3ds Max 2026.
 
 ### Menu & MacroScripts
 
-On startup, `Contents/Post-Start-Up_Scripts/TotalWarRMV2_Startup.ms` registers a **Total War** menu on the 3ds Max main menu bar (right before **Help** via `#cuiRegisterMenus`) with:
+On startup, `Contents/Post-Start-Up_Scripts/TotalWarRMV2_Startup.ms` registers a **Total War** menu on the 3ds Max main menu bar (right before **Help** via `#cuiRegisterMenus`) containing:
 
 - **Total War Tool Panel** (`TW_OpenPanel`) — opens/focuses the dockable PySide6 panel (`TotalWarRMV2Dock`)
-- **Import .rigid_model_v2...** (`TW_ImportRMV2`)
-- **Export .rigid_model_v2...** (`TW_ExportRMV2`)
-- **Import .anim...** (`TW_ImportAnim`)
-- **Export .anim...** (`TW_ExportAnim`)
+- **Import / Export / Batch Export `.rigid_model_v2...`** (`TW_ImportRMV2`, `TW_ExportRMV2`, `TW_BatchExportRMV2`)
+- **Import / Export `.anim...`** (`TW_ImportAnim`, `TW_ExportAnim`)
+- **Pre-Rome 2 (Shogun 2 / Napoleon / Empire)** submenu:
+  - **Import / Export ARM / Rigid Model...** (`TW_ImportARM`, `TW_ExportARM`)
+  - **Import / Export `.variant_part_mesh...`** (`TW_ImportVMPF`, `TW_ExportVMPF`)
+  - **Import / Export `.variant_weighted_mesh...`** (`TW_ImportVWM`, `TW_ExportVWM`)
+  - **Import / Export `.rigid_model_animation...`** (`TW_ImportRMA`, `TW_ExportRMA`)
 
-All five actions are also exposed under **Customize -> Customize User Interface** in the **`Total War`** category so you can bind hotkeys or toolbar buttons.
+All 14 MacroScripts carry hover tooltips and are exposed under **Customize -> Customize User Interface** in the **`Total War`** category.
 
-### Tool Panel Tabs
+### Tool Panel Tabs (with Hover Tooltips Everywhere)
 
-1. **Import / Export**: Quick launch buttons for RMV2/Anim import, export, batch export of all scene roots, and status/warning logs.
-2. **Model & LODs**: Manage RMV2 Root Dummy helpers (version, skeleton name, attachment points) and LOD Dummy hierarchy (level, camera switch distances, quality levels, isolate best LOD).
-3. **Mesh & Textures**: Edit per-mesh RMV2 metadata (`vertex_format`, `material_id`, `alpha_mode`, `shader_name`, `matrix_index`), inspect/edit pack texture slots, populate defaults, and rebuild viewport PBR previews (`PhysicalMaterial`).
-4. **Skeleton & Settings**: Inspect/edit `.anim` skeleton metadata (`anim_version`, `anim_fps`, v7+ bone `flags`), configure persisted **Texture Root Directory** and **Default Scale** via `QSettings`, and verify Python runtime dependencies.
-
----
-
-## Conventions & Workflows
-
-- **Coordinate System**: Total War files use Y-up coordinates, whereas 3ds Max uses Z-up. Conversion between game space `(x, y, z)` and 3ds Max space `(-x, -z, y)` (plus UV V-flip and triangle winding reversal) happens automatically on import and export, leaving viewport orientation upright without baking root rotations onto your scene nodes.
-- **Scene Hierarchy**:
-  - **RMV2 Root (`Dummy`)** -> per-LOD **`Dummy`** helpers (each assigned to a matching 3ds Max Layer, with only LOD0 visible by default on multi-LOD imports) -> **`Editable_Mesh`** (or **`SplineShape`** for `MAT_ROPE` ropes) children.
-  - **Skeleton (`Dummy`)** -> **Bone** hierarchy using `Linear_Position` and `Linear_Rotation` controllers for lossless key-per-frame round-tripping.
-- **Metadata Preservation**: All Total War attributes (`MeshSettings`, `RootSettings`, `LodSettings`, `SkeletonSettings`, `BoneMetadata`, extra channel arrays, and pending bone weights prior to skeleton binding) are stored in UTF-8 JSON chunks on 3ds Max `AppData`.
-- **Two-Order Import Workflow**:
-  - *Skeleton first*: Import the skeleton `.anim` (bind-pose / `'building'`), select it (or any node inside the model root), then import `.rigid_model_v2` — meshes automatically bind via a `Skin` modifier (or reparent rigidly to their `matrix_index` bone).
-  - *Model first*: Import `.rigid_model_v2` without a skeleton (weights are cached in node AppData slot 1), select the model root or meshes, then import the skeleton `.anim` — pending weights are promoted into live `Skin` modifiers (and `matrix_index` pieces attach rigidly) automatically.
-- **Materials**: Viewport previews use `PhysicalMaterial` with `BitmapTexture` + `Normal_Bump` resolved from your configured **Texture Root Directory**. Exact pack-relative `.dds` paths remain in each mesh's `Texture Slots` metadata so exports are unaffected by preview setups.
+1. **Import / Export**: Live **Scene Units** readout, launch buttons for modern RMV2/Anim and Pre-Rome 2 formats, batch export, and operation log.
+2. **Model & LODs**: Select **Container Format** (`RMV2`, `ARM`, `RIGID`, `VMPF`, `VWM`) and format version; capability-driven fields adapt automatically (Root Material Names for VMPF v3, Root Shader Parameters for VMPF/VWM, Skeleton Name, Attachment Points, and interactive LOD table).
+3. **Mesh & Textures**: Capability-driven mesh metadata (`vertex_format`, `material_id`, `alpha_mode`, `render_flag`, `shader_name`, `texture_directory`, `filters`, `matrix_index`, VMPF part material names, ARM v4+ / VWM attachment shader parameters), **Copy Settings to Selected**, texture slots editor, and `PhysicalMaterial` viewport preview builder.
+4. **Skeleton & Settings**: Edit `.anim` skeleton metadata (`anim_version` `v0–v8`, `header_type`, `anim_fps`, `flags`, preserved `events` summary), configure persisted **Auto-convert Units**, **Texture Root Directory**, and **Default Scale** via `QSettings`, and verify runtime dependencies.

@@ -17,8 +17,67 @@ APP_DATA_SLOT_META = 0
 APP_DATA_SLOT_PENDING_WEIGHTS = 1
 APP_DATA_SLOT_EXTRA_ATTRS = 2
 
-RMV2_VERSIONS = (5, 6, 7, 8)
-ANIM_VERSIONS = (4, 5, 6, 7, 8)
+RMV2_VERSIONS = (1, 2, 3, 5, 6, 7, 8)
+ANIM_VERSIONS = (0, 1, 4, 5, 6, 7, 8)
+ARM_VERSIONS = (0, 1, 2, 3, 4, 5)
+VMPF_VERSIONS = (0, 2, 3)
+VWM_VERSIONS = (0, 1)
+
+VMPF_SKINNED = "VMPF_SKINNED"
+VMPF_RIGID = "VMPF_RIGID"
+
+CONTAINER_ITEMS: list[tuple[str, str, str]] = [
+    ("RMV2", "RMV2 (.rigid_model_v2)", "Total War Rigid Model v2 container (Shogun 2 through Warhammer 3)"),
+    ("ARM", "ARM (.animatable_rigid_model)", "Animatable Rigid Model — rigid pieces attached to skeleton bones (Empire / Napoleon / Shogun 2)"),
+    ("RIGID", "Rigid Model (.rigid_model)", "Static Rigid Model with overall bounding box (Empire / Napoleon / Shogun 2)"),
+    ("VMPF", "VMPF (.variant_part_mesh)", "Variant Part Mesh — Shogun 2 unit parts (skinned or rigid/named library)"),
+    ("VWM", "VWM (.variant_weighted_mesh)", "Variant Weighted Mesh — Empire & Napoleon multi-influence unit parts + rigid attachments"),
+]
+
+RMV2_VERSION_ITEMS: list[tuple[int, str, str]] = [
+    (8, "v8 (Warhammer 3)", "RMV2 v8 — Total War: Warhammer III"),
+    (7, "v7 (Warhammer 1-2 / Troy / 3K / Pharaoh)", "RMV2 v7 — Warhammer I/II, Three Kingdoms, Troy, Pharaoh"),
+    (6, "v6 (Attila / Thrones of Britannia)", "RMV2 v6 — Attila & Thrones of Britannia"),
+    (5, "v5 (Rome 2)", "RMV2 v5 — Total War: Rome II (UTF-16 strings)"),
+    (3, "v3 (Rome 2 UI / Shogun 2)", "RMV2 v3 — Shogun 2 material layout (also used for Rome II 3D UI)"),
+    (2, "v2 (Shogun 2)", "RMV2 v2 — Shogun 2 standard model layout"),
+    (1, "v1 (Shogun 2)", "RMV2 v1 — Early Shogun 2 model layout (no shader name in material)"),
+]
+
+ARM_VERSION_ITEMS: list[tuple[int, str, str]] = [
+    (5, "v5 (Shogun 2)", "ARM/Rigid v5 — 4 texture slots, shader parameters, colour + UV0 + UV1"),
+    (4, "v4 (Napoleon / Shogun 2)", "ARM/Rigid v4 — 4 texture slots, shader parameters, colour + UV0 + UV1"),
+    (3, "v3 (Shogun 2, no params)", "ARM/Rigid v3 — 4 texture slots, colour + UV0 + UV1, no shader parameters"),
+    (2, "v2 (Shogun 2, 3 textures)", "ARM/Rigid v2 — 3 texture slots, colour + UV0, no shader parameters"),
+    (1, "v1 (Empire / Napoleon)", "ARM/Rigid v1 — 1 diffuse texture slot, colour + UV0, no shader parameters"),
+    (0, "Headerless (v0)", "Headerless ARM/Rigid v0 — 1 diffuse texture slot, UV0 only, no colour or parameters"),
+]
+
+VMPF_VERSION_ITEMS: list[tuple[int, str, str]] = [
+    (3, "v3 (Shogun 2)", "VMPF v3 — stores skeleton name plus 3 material set names in trailer"),
+    (2, "v2 (Shogun 2, single mat)", "VMPF v2 — stores skeleton name in trailer; omits trailing material set names"),
+    (0, "v0 (Shogun 2 early)", "VMPF v0 — early Shogun 2 layout (40-byte skinned vertex stride)"),
+]
+
+VWM_VERSION_ITEMS: list[tuple[int, str, str]] = [
+    (1, "v1 (Empire / Napoleon)", "VWM v1 — header magic/version, shader parameters, named parts, attachments section"),
+    (0, "Headerless (v0)", "Headerless VWM v0 — no header or shader parameters; supports testdata / unitmodels variants"),
+]
+
+ANIM_VERSION_ITEMS: list[tuple[int, str, str]] = [
+    (8, "v8 (3K / Troy / WH3)", ".anim v8 — Three Kingdoms, Troy, Warhammer III (per-bone rate parts)"),
+    (7, "v7 (Warhammer / Thrones / Pharaoh)", ".anim v7 — Warhammer I/II, Thrones of Britannia, Pharaoh (static + dynamic frames)"),
+    (6, "v6 (Attila / Rome 2)", ".anim v6 — Attila & Rome II compressed single-part animation"),
+    (5, "v5 (Rome 2)", ".anim v5 — Rome II compressed UTF-8 animation"),
+    (4, "v4 (Rome 2 early)", ".anim v4 — Early Rome II uncompressed float32 frames (UTF-16 strings)"),
+    (1, "v1 (Shogun 2 / Napoleon / Empire)", ".anim v1 — Shogun 2 / Napoleon / Empire headered uncompressed layout + event block"),
+    (0, "Headerless v0 (Shogun 2 / Empire / Napoleon)", ".anim v0 — Headerless Shogun 2 / Empire / Napoleon layout (written only for headerless assets)"),
+]
+
+ANIM_HEADER_TYPE_ITEMS: list[tuple[int, str, str]] = [
+    (0, "Type 0", "Header type 0 (commonly used for character / static skeleton clips)"),
+    (1, "Type 1", "Header type 1 (standard animated clip header type)"),
+]
 
 VERTEX_FORMAT_ITEMS = [
     ("AUTO", "Auto", "Static if the mesh has no bone weights, otherwise Cinematic (4 influences)"),
@@ -37,7 +96,71 @@ VERTEX_FORMAT_ITEMS = [
     ("S2_STATIC", "Shogun 2 Static", "Like Static with a single UV channel (28 bytes)"),
     ("S2_STATIC_FLOAT", "Shogun 2 Static (float)", "Static with full float32 positions and UVs (44 bytes)"),
     ("S2_BOW_WAVE", "Shogun 2 Bow Wave", "Ship bow wave layout (24 bytes)"),
+    (VMPF_SKINNED, "VMPF Skinned", "Shogun 2 unit part skinned to up to 2 skeleton bones (vertices stored bone-local)"),
+    (VMPF_RIGID, "VMPF Rigid", "Shogun 2 rigid/named variant part (64-byte unskinned vertex)"),
 ]
+
+FIELD_TOOLTIPS: dict[str, str] = {
+    "auto_unit_scale": (
+        "Automatically convert between Total War game metres and the active 3ds Max System Units "
+        "(e.g. Inches: 1 m = 39.3701 units). Turn off for raw 1:1 file units."
+    ),
+    "global_scale": (
+        "Extra manual scale multiplier stacked on top of automatic unit conversion "
+        "(keep at 1.0 unless intentionally rescaling assets)."
+    ),
+    "container": "Target Total War file container format when exporting or editing metadata for this asset.",
+    "version": "Binary format version written when exporting this asset container.",
+    "skeleton_name": (
+        "Name of the matching game skeleton (for example 'humanoid01' or 'man_shogun'); "
+        "written into the file header/trailer so the engine can bind or animate the mesh."
+    ),
+    "source": "Choose whether to export the RMV2 root helper containing the selection, or only the selected meshes.",
+    "import_lods": "Import all LOD levels from the file or only LOD0 (highest detail).",
+    "attach_skeleton": "Automatically bind imported meshes to an existing Total War skeleton in the scene or selection.",
+    "build_materials": "Create 3ds Max PhysicalMaterial preview materials wired to resolved DDS textures on disk.",
+    "texture_root": "Root folder (typically an extracted 'data/' directory) searched when resolving relative texture paths.",
+    "create_attach_empties": "Create Point helpers for attachment points embedded in RMV2 weighted materials.",
+    "high_precision": "Encode UV coordinates and weighted normals at higher float precision on export (RMV2 v6+).",
+    "auto_lods": "Automatically decimate LOD0 into coarse LOD levels during export using the Model Root's LOD rules.",
+    "auto_lod_count": "Number of LOD levels to generate when Auto-Generate LODs is enabled.",
+    "write_attach_points": "Include attachment points stored on the model root when exporting RMV2 weighted materials.",
+    "anim_mode": "Choose between auto-detecting skeleton vs. animation, creating a new skeleton hierarchy, or applying keys to an existing skeleton.",
+    "anim_export_mode": "Export the full timeline animation frame range, or export a 2-frame static bind pose matching CA skeleton files.",
+    "anim_import_animation": "Also key animation frames on frame 0+ when importing a file detected as a bind-pose skeleton.",
+    "anim_attach_meshes": "Bind selected or root-owned meshes (Skin weights / rigid bone parenting) onto the imported skeleton.",
+    "anim_version": "Binary .anim version to export (v4-v8 modern; v1 Shogun 2 / Napoleon / Empire; v0 headerless).",
+    "anim_fps": "Playback frame rate (Hz) embedded in the .anim file header.",
+    "anim_header_type": "Integer type flag stored in modern .anim headers (0 or 1).",
+    "anim_flags": "Comma-separated animation flags written into .anim v7+ headers.",
+    "anim_frame_start": "First timeline frame to sample when exporting Animation mode.",
+    "anim_frame_end": "Last timeline frame to sample when exporting Animation mode.",
+    "model_name": "Part/mesh name written inside the RMV2 material header (up to 31 characters).",
+    "vertex_format": "Vertex buffer layout and bone influence count for this mesh.",
+    "material_id": "CA ModelMaterialEnum shader/material identifier (only RMV2 v5+).",
+    "material_id_raw": "Numeric ModelMaterialEnum value used when Material ID is set to Other (raw id).",
+    "alpha_mode": "Alpha blending/cutout int parameter (INT_PARAM_ALPHA) written on RMV2 v5+ weighted materials.",
+    "render_flag": "Per-model bitmask / render flags stored in the RMV2 common header.",
+    "shader_name": "Engine shader name referenced by RMV2 v6+ and Shogun 2 v2/v3 materials.",
+    "texture_directory": "Texture directory prefix stored on RMV2 v5+ weighted materials.",
+    "filters": "Visibility/campaign filter string stored in the RMV2 material header.",
+    "matrix_index": "Single bone index a rigid piece moves with (-1 if unattached or skinned via weights).",
+    "parent_matrix_index": "Optional parent bone/matrix index in RMV2 v5+ materials (-1 if none).",
+    "textures": "Texture paths (or bare texture set names in ARM / Rigid) written into the material's texture slots.",
+    "shader_params": "Named float and vec4 material shader parameters (used by ARM v4+, Rigid v4+, VMPF, and VWM v1).",
+    "material_names": "Material set names stored in VMPF trailers (v3) or per-part headers (VMPF Rigid).",
+    "has_attachment": "Write the optional trailing attachment point transform block on VMPF export.",
+    "copy_settings": "Copy RMV2/ARM/VMPF/VWM mesh settings from the primary selected mesh to all other selected meshes.",
+    "arm_use_bone_world": "Bake rigid meshes around their attached bone's transform on ARM export instead of assuming identity.",
+    "arm_use_custom_bbox": "Write explicit scene bounding box coordinates into static .rigid_model footers instead of auto-computing.",
+    "vmpf_import_skeleton": "Path to a matching .anim skeleton file so VMPF bone-local vertices skin accurately on import.",
+    "vwm_import_lod_mode": "Merge accompanying _lod1/_lod2/... files found beside the chosen VWM, or import only this file.",
+    "vwm_hide_variants": "Hide alternate numbered body/equipment variants after import so only the first variant per slot is visible.",
+    "vwm_skeleton_path": "Path to the unit's .anim skeleton (required to skin VWM bone-local vertices).",
+    "vwm_split_lods": "Write separate _lod0/_lod1/... .variant_weighted_mesh files when exporting multiple LOD helpers.",
+    "rma_import_skeleton": "Also build or reuse the embedded headerless .anim skeleton/animation from the .rigid_model_animation file.",
+    "rma_anim_path": "Optional external .anim path whose animation frames replace the embedded clip on RMA export.",
+}
 
 VERTEX_FORMAT_TO_INT = {
     "STATIC": rf.VF_STATIC,
@@ -198,19 +321,54 @@ class LodOverrideData(_JsonMixin):
 
 
 @dataclass
+class ShaderParam(_JsonMixin):
+    name: str = ""
+    kind: str = "FLOAT"  # "FLOAT" or "VEC4"
+    float_value: float = 0.0
+    vec4_value: list[float] = field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0])
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ShaderParam:
+        raw_v = list(data.get("vec4_value", [1.0, 1.0, 1.0, 1.0]))
+        if len(raw_v) != 4:
+            raw_v = [1.0, 1.0, 1.0, 1.0]
+        kind = str(data.get("kind", "FLOAT")).upper()
+        if kind not in ("FLOAT", "VEC4"):
+            kind = "FLOAT"
+        return cls(
+            name=str(data.get("name", "")),
+            kind=kind,
+            float_value=float(data.get("float_value", 0.0)),
+            vec4_value=[float(v) for v in raw_v],
+        )
+
+
+@dataclass
 class RootSettings(_JsonMixin):
     is_rmv2_root: bool = True
+    container: str = "RMV2"
     version: int = 8
+    arm_version: int = 5
+    vmpf_version: int = 3
+    vwm_version: int = 1
     skeleton_name: str = ""
     attach_points: list[AttachPointData] = field(default_factory=list)
     lod_overrides: list[LodOverrideData] = field(default_factory=list)
+    shader_params: list[ShaderParam] = field(default_factory=list)
+    shader_params_initialized: bool = False
+    material_names: list[str] = field(default_factory=list)
+    has_attachment: bool = False
     node_kind: str = "ROOT"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RootSettings:
         return cls(
             is_rmv2_root=bool(data.get("is_rmv2_root", True)),
+            container=str(data.get("container", "RMV2")),
             version=int(data.get("version", 8)),
+            arm_version=int(data.get("arm_version", 5)),
+            vmpf_version=int(data.get("vmpf_version", 3)),
+            vwm_version=int(data.get("vwm_version", 1)),
             skeleton_name=str(data.get("skeleton_name", "")),
             attach_points=[
                 AttachPointData.from_dict(ap)
@@ -220,6 +378,13 @@ class RootSettings(_JsonMixin):
                 LodOverrideData.from_dict(ov)
                 for ov in data.get("lod_overrides", [])
             ],
+            shader_params=[
+                ShaderParam.from_dict(p)
+                for p in data.get("shader_params", [])
+            ],
+            shader_params_initialized=bool(data.get("shader_params_initialized", False)),
+            material_names=[str(m) for m in data.get("material_names", [])],
+            has_attachment=bool(data.get("has_attachment", False)),
             node_kind=str(data.get("node_kind", "ROOT")),
         )
 
@@ -260,6 +425,9 @@ class MeshSettings(_JsonMixin):
     parent_matrix_index: int = -1
     textures: list[TextureSlot] = field(default_factory=list)
     textures_initialized: bool = False
+    shader_params: list[ShaderParam] = field(default_factory=list)
+    shader_params_initialized: bool = False
+    material_names: list[str] = field(default_factory=list)
     extra_json: str = ""
     rigid_bone_attached: bool = False
     assigned_lod_name: str = ""
@@ -281,6 +449,9 @@ class MeshSettings(_JsonMixin):
             parent_matrix_index=int(data.get("parent_matrix_index", -1)),
             textures=[TextureSlot.from_dict(t) for t in data.get("textures", [])],
             textures_initialized=bool(data.get("textures_initialized", False)),
+            shader_params=[ShaderParam.from_dict(p) for p in data.get("shader_params", [])],
+            shader_params_initialized=bool(data.get("shader_params_initialized", False)),
+            material_names=[str(m) for m in data.get("material_names", [])],
             extra_json=str(data.get("extra_json", "")),
             rigid_bone_attached=bool(data.get("rigid_bone_attached", False)),
             assigned_lod_name=str(data.get("assigned_lod_name", "")),
@@ -334,13 +505,23 @@ class BoneMetadata(_JsonMixin):
         )
 
 
-def default_lod_overrides(version: int, rigged: bool) -> list[LodOverrideData]:
-    """Build 4 default auto-LOD override rows matching Blender's export_rmv2."""
-    formats = (
-        ["CINEMATIC", "CINEMATIC", "WEIGHTED", "WEIGHTED"]
-        if rigged
-        else ["STATIC"] * 4
-    )
+def default_lod_overrides(
+    version: int,
+    rigged: bool,
+    container: str = "RMV2",
+) -> list[LodOverrideData]:
+    """Build 4 default auto-LOD override rows matching Blender's export modules."""
+    c = str(container or "RMV2").upper()
+    if c == "VMPF":
+        formats = [VMPF_SKINNED if rigged else VMPF_RIGID] * 4
+    elif version in rf.SHOGUN2_VERSIONS:
+        formats = ["S2_STATIC"] * 4
+    else:
+        formats = (
+            ["CINEMATIC", "CINEMATIC", "WEIGHTED", "WEIGHTED"]
+            if rigged
+            else ["STATIC"] * 4
+        )
     rows: list[LodOverrideData] = []
     for level in range(4):
         rows.append(
@@ -354,9 +535,110 @@ def default_lod_overrides(version: int, rigged: bool) -> list[LodOverrideData]:
     return rows
 
 
-def ensure_default_textures(settings: MeshSettings) -> None:
+def active_version(rs: RootSettings | None) -> int:
+    """Return the active version integer for `rs.container` (handling version 0 safely)."""
+    if rs is None:
+        return 8
+    c = str(rs.container or "RMV2").upper()
+    if c in ("ARM", "RIGID"):
+        return int(rs.arm_version)
+    if c == "VMPF":
+        return int(rs.vmpf_version)
+    if c == "VWM":
+        return int(rs.vwm_version)
+    return int(rs.version)
+
+
+def set_active_version(rs: RootSettings, version: int) -> None:
+    """Set the version integer on `rs` corresponding to `rs.container`."""
+    c = str(rs.container or "RMV2").upper()
+    v = int(version)
+    if c in ("ARM", "RIGID"):
+        rs.arm_version = v
+    elif c == "VMPF":
+        rs.vmpf_version = v
+    elif c == "VWM":
+        rs.vwm_version = v
+    else:
+        rs.version = v
+
+
+def version_items_for_container(container: str) -> list[tuple[int, str, str]]:
+    """Return `(version, label, tooltip)` items for `container`."""
+    c = str(container or "RMV2").upper()
+    if c in ("ARM", "RIGID"):
+        return ARM_VERSION_ITEMS
+    if c == "VMPF":
+        return VMPF_VERSION_ITEMS
+    if c == "VWM":
+        return VWM_VERSION_ITEMS
+    return RMV2_VERSION_ITEMS
+
+
+def params_to_tw(
+    params: list[ShaderParam],
+) -> tuple[list[tuple[str, float]], list[tuple[str, tuple[float, float, float, float]]]]:
+    """Split `ShaderParam` entries into `(float_params, vec4_params)` tuples."""
+    floats: list[tuple[str, float]] = []
+    vec4s: list[tuple[str, tuple[float, float, float, float]]] = []
+    for p in params:
+        name = str(p.name)
+        if not name:
+            continue
+        if p.kind.upper() == "VEC4":
+            vals = list(p.vec4_value)[:4]
+            vals += [0.0] * (4 - len(vals))
+            vec4s.append((name, (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))))
+        else:
+            floats.append((name, float(p.float_value)))
+    return floats, vec4s
+
+
+def params_from_tw(
+    float_params: list[tuple[str, float]],
+    vec4_params: list[tuple[str, tuple[float, float, float, float]]],
+) -> list[ShaderParam]:
+    """Combine binary float and vec4 parameter lists into `ShaderParam` dataclasses."""
+    out = [
+        ShaderParam(name=str(name), kind="FLOAT", float_value=float(val))
+        for name, val in float_params
+    ]
+    for name, val in vec4_params:
+        vec = [float(v) for v in val][:4]
+        vec += [0.0] * (4 - len(vec))
+        out.append(ShaderParam(name=str(name), kind="VEC4", vec4_value=vec))
+    return out
+
+
+def ensure_default_params(settings: RootSettings | MeshSettings) -> None:
+    """Populate vanilla default float/vec4 shader params once for uninitialized assets."""
+    if settings.shader_params_initialized:
+        return
+    if not settings.shader_params:
+        from tw_formats import arm_format as armf
+
+        floats, vec4s = armf.default_params()
+        settings.shader_params = params_from_tw(floats, vec4s)
+    settings.shader_params_initialized = True
+
+
+def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> None:
     """Populate missing core texture slots once for scratch/uninitialized meshes."""
     if settings.textures_initialized:
+        return
+    c = str(container or "RMV2").upper()
+    if c in ("ARM", "RIGID"):
+        arm_slot_ids = (
+            rf.TEXTURE_TYPE_DIFFUSE,
+            rf.TEXTURE_TYPE_NORMAL,
+            12,  # Gloss
+            rf.TEXTURE_TYPE_AMBIENT_OCCLUSION,
+        )
+        present = {slot.type_as_int() for slot in settings.textures}
+        for tid in arm_slot_ids:
+            if tid not in present:
+                settings.textures.append(TextureSlot.from_int(tid, ""))
+        settings.textures_initialized = True
         return
     present = {slot.type_as_int() for slot in settings.textures}
     for ttype, path in DEFAULT_TEXTURES.items():

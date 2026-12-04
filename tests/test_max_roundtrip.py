@@ -652,12 +652,10 @@ def test_rmv2_sphere_collider_tracking(tmp_path: Path) -> None:
 
 def test_rmv2_unsupported_version_and_materials(tmp_path: Path) -> None:
     backend = MockMaxBackend()
-    s2 = rf.RmvFile(version=2)
-    bad = tmp_path / "s2.rigid_model_v2"
-    bad.write_bytes(b"RMV2\x02\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * 520)
-    with pytest.raises(Rmv2ImportError, match="Phase 1 supports versions 5-8"):
+    bad = tmp_path / "bad_v99.rigid_model_v2"
+    bad.write_bytes(b"RMV2\x63\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * 520)
+    with pytest.raises(Rmv2ImportError, match="Unsupported RMV2 version 99"):
         import_rmv2.import_file(backend, str(bad))
-    _ = s2
 
     # Material path resolution falls back to .png when .dds absent on disk
     tex_dir = tmp_path / "tex" / "unit"
@@ -918,3 +916,67 @@ def test_anim_and_export_guardrails(tmp_path: Path) -> None:
 
     # Keep os import cleanly exercised for existing style parity
     assert os.path.isfile(skel_path)
+
+
+def test_rmv2_and_anim_unit_scale_inches_and_cm(tmp_path: Path) -> None:
+    mat = rf.WeightedMaterial(
+        material_id=rf.MAT_DEFAULT,
+        vertex_format=rf.VF_STATIC,
+        model_name="crate",
+    )
+    rmv = rf.RmvFile(
+        version=8,
+        skeleton_name="",
+        lods=[rf.RmvLod(camera_distance=100.0, lod_level=0, models=[rf.RmvModel(mat, _make_grid_mesh(0))])],
+    )
+    src_rmv = tmp_path / "crate.rigid_model_v2"
+    src_rmv.write_bytes(rf.save(rmv))
+    orig_pos = rmv.lods[0].models[0].mesh.positions
+
+    # Inches (default 3ds Max system unit: 1 m = 39.37007874... in)
+    b_in = MockMaxBackend(system_unit_type="inches", system_unit_scale=1.0)
+    root_in, _, _ = import_rmv2.import_file(b_in, str(src_rmv), {"build_materials": False})
+    mesh_in = scene_layout.mesh_nodes_under_root(b_in, root_in)[0]
+    in_factor = math3d.meters_to_unit_factor("inches", 1.0)
+    assert abs(float(np.abs(mesh_in.positions).max()) - float(np.abs(orig_pos).max()) * in_factor) < 1e-2
+
+    dst_rmv_in = tmp_path / "crate_in_out.rigid_model_v2"
+    b_in.set_selection([root_in])
+    export_rmv2.export_file(b_in, str(dst_rmv_in), {"version": 8})
+    out_in = rf.load(dst_rmv_in.read_bytes()).lods[0].models[0].mesh.positions
+    assert np.allclose(out_in, orig_pos, atol=1e-4)
+
+    # Centimeters (1 m = 100 cm)
+    b_cm = MockMaxBackend(system_unit_type="centimeters", system_unit_scale=1.0)
+    root_cm, _, _ = import_rmv2.import_file(b_cm, str(src_rmv), {"build_materials": False})
+    mesh_cm = scene_layout.mesh_nodes_under_root(b_cm, root_cm)[0]
+    assert abs(float(np.abs(mesh_cm.positions).max()) - float(np.abs(orig_pos).max()) * 100.0) < 1e-2
+
+    # Disabling auto_unit_scale preserves raw 1:1 metre coordinates even under Inches
+    b_raw = MockMaxBackend(system_unit_type="inches", system_unit_scale=1.0)
+    root_raw, _, _ = import_rmv2.import_file(
+        b_raw, str(src_rmv), {"build_materials": False, "auto_unit_scale": False}
+    )
+    mesh_raw = scene_layout.mesh_nodes_under_root(b_raw, root_raw)[0]
+    assert abs(float(np.abs(mesh_raw.positions).max()) - float(np.abs(orig_pos).max())) < 1e-4
+
+    # .anim under Inches
+    clip = _make_clip_anim(version=7, num_frames=3)
+    src_anim = tmp_path / "hero_in.anim"
+    src_anim.write_bytes(af.save(clip))
+    skel_in, _, _ = import_anim.import_file(
+        b_in, str(src_anim), {"mode": "SKELETON", "import_animation": True}
+    )
+    bone0 = skeleton.bone_nodes_by_index(b_in, skel_in)[0]
+    r_orig = af.resolve_all(clip)
+    expected_z = float(r_orig.translations[0, 0, 1]) * in_factor
+    assert abs(float(b_in.get_node_transform_mat4(bone0)[2, 3]) - expected_z) < 1e-3
+
+    dst_anim_in = tmp_path / "hero_in_out.anim"
+    b_in.set_selection([skel_in])
+    export_anim.export_file(
+        b_in, str(dst_anim_in), {"version": 7, "frame_start": 0, "frame_end": 2}
+    )
+    r_round = af.resolve_all(af.load(dst_anim_in.read_bytes()))
+    assert np.allclose(r_round.translations, r_orig.translations, atol=1e-4)
+

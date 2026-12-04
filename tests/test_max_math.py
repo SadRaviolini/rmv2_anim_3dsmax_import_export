@@ -155,3 +155,37 @@ def test_compute_tangents_and_binormals() -> None:
     )
     assert np.allclose(np.linalg.norm(t2, axis=1), 1.0, atol=1e-5)
     assert np.allclose(np.linalg.norm(b2, axis=1), 1.0, atol=1e-5)
+
+
+def test_system_unit_conversion_and_scale_resolvers() -> None:
+    import pytest
+
+    from tests.mock_max_backend import MockMaxBackend
+
+    assert abs(math3d.unit_to_meters_factor("inches", 1.0) - 0.0254) < 1e-12
+    assert abs(math3d.meters_to_unit_factor("#Inches", 1.0) - (1.0 / 0.0254)) < 1e-9
+    assert abs(math3d.meters_to_unit_factor("centimeters", 1.0) - 100.0) < 1e-12
+    assert abs(math3d.meters_to_unit_factor("millimeters", 1.0) - 1000.0) < 1e-12
+    assert abs(math3d.meters_to_unit_factor("feet", 1.0) - (1.0 / 0.3048)) < 1e-9
+    assert abs(math3d.unit_to_meters_factor("meters", 1.0) - 1.0) < 1e-12
+    assert abs(math3d.unit_to_meters_factor("inches", 2.0) - 0.0508) < 1e-12
+
+    with pytest.raises(ValueError):
+        math3d.unit_to_meters_factor("furlongs", 1.0)
+    with pytest.raises(ValueError):
+        math3d.meters_to_unit_factor("inches", 0.0)
+
+    b_in = MockMaxBackend(system_unit_type="inches", system_unit_scale=1.0)
+    imp = math3d.resolve_import_scale(b_in, global_scale=1.0, auto_unit_scale=True)
+    exp = math3d.resolve_export_scale(b_in, global_scale=1.0, auto_unit_scale=True)
+    assert abs(imp - (1.0 / 0.0254)) < 1e-9
+    assert abs(exp - 0.0254) < 1e-12
+    assert abs(imp * exp - 1.0) < 1e-12
+
+    assert math3d.resolve_import_scale(b_in, global_scale=2.0, auto_unit_scale=False) == 2.0
+    assert math3d.resolve_export_scale(b_in, global_scale=0.5, auto_unit_scale=False) == 0.5
+
+    summary = math3d.format_system_unit_summary("inches", 1.0)
+    assert "Inches" in summary
+    assert "39.37" in summary
+

@@ -52,7 +52,11 @@ class MockNode:
 class MockMaxBackend(MaxSceneBackend):
     """Pure-Python/NumPy mock 3ds Max scene graph implementing all MaxSceneBackend ops."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        system_unit_type: str = "meters",
+        system_unit_scale: float = 1.0,
+    ) -> None:
         self._next_handle = 1
         self._nodes: list[MockNode] = []
         self._selection: list[MockNode] = []
@@ -62,6 +66,11 @@ class MockMaxBackend(MaxSceneBackend):
         self.anim_range: tuple[int, int] = (0, 100)
         self.current_frame: int = 0
         self.redraw_count: int = 0
+        self.system_unit_type: str = str(system_unit_type)
+        self.system_unit_scale: float = float(system_unit_scale)
+
+    def get_system_unit_info(self) -> tuple[str, float]:
+        return self.system_unit_type, float(self.system_unit_scale)
 
     def _new_handle(self) -> int:
         h = self._next_handle

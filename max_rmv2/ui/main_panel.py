@@ -1,18 +1,29 @@
-"""Dockable PySide6 panel for Total War RMV2 & Anim editing in 3ds Max 2026."""
+"""Dockable PySide6 panel for Total War RMV2, Pre-Rome 2 & Anim tools in 3ds Max 2026."""
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
 from PySide6 import QtCore, QtWidgets
 
 from .. import (
+    capabilities,
     export_anim,
+    export_arm,
+    export_rma,
     export_rmv2,
+    export_vmpf,
+    export_vwm,
     import_anim,
+    import_arm,
+    import_rma,
     import_rmv2,
+    import_vmpf,
+    import_vwm,
     materials,
+    math3d,
     metadata,
     scene_layout,
     skeleton,
@@ -20,11 +31,37 @@ from .. import (
 from ..max_backend import MaxSceneBackend, get_default_backend
 from .dialogs import (
     ExportAnimDialog,
+    ExportArmDialog,
+    ExportRmaDialog,
     ExportRmv2Dialog,
+    ExportVmpfDialog,
+    ExportVwmDialog,
     ImportAnimDialog,
+    ImportArmDialog,
+    ImportRmaDialog,
     ImportRmv2Dialog,
+    ImportVmpfDialog,
+    ImportVwmDialog,
+    _add_row,
+    _populate_combo,
+    _set_tip,
     check_runtime_dependencies,
 )
+
+
+def _format_vec4(vals: list[float]) -> str:
+    padded = (list(vals) + [0.0, 0.0, 0.0, 0.0])[:4]
+    return ", ".join(f"{float(v):g}" for v in padded)
+
+
+def _parse_vec4(text: str) -> list[float] | None:
+    parts = [p.strip() for p in text.replace(";", ",").split(",") if p.strip()]
+    if len(parts) != 4:
+        return None
+    try:
+        return [float(p) for p in parts]
+    except ValueError:
+        return None
 
 
 class TotalWarDockWidget(QtWidgets.QDockWidget):
@@ -38,7 +75,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         qsettings: QtCore.QSettings | None = None,
         interactive: bool = True,
     ) -> None:
-        super().__init__("Total War RMV2 / Anim", parent)
+        super().__init__("Total War RMV2 / Legacy / Anim", parent)
         self.setObjectName("TotalWarRMV2Dock")
         self.setAllowedAreas(
             QtCore.Qt.DockWidgetArea.LeftDockWidgetArea
@@ -56,6 +93,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self._current_mesh: Any | None = None
         self._current_skel: Any | None = None
         self._lod_nodes: list[Any] = []
+        self._root_form_rows: dict[str, tuple[QtWidgets.QLabel, QtWidgets.QWidget]] = {}
+        self._mesh_form_rows: dict[str, tuple[QtWidgets.QLabel, QtWidgets.QWidget]] = {}
 
         container = QtWidgets.QWidget(self)
         root_layout = QtWidgets.QVBoxLayout(container)
@@ -64,7 +103,15 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         # Header / selection sync bar
         top_bar = QtWidgets.QHBoxLayout()
         self.selection_label = QtWidgets.QLabel("Selection: (none)", container)
+        _set_tip(
+            self.selection_label,
+            "Active 3ds Max selection summary synchronized with the Total War panel.",
+        )
         self.refresh_btn = QtWidgets.QPushButton("Refresh Selection", container)
+        _set_tip(
+            self.refresh_btn,
+            "Re-read the active 3ds Max selection and refresh Root, Mesh, Skeleton, and Unit info.",
+        )
         self.refresh_btn.clicked.connect(self.refresh_from_selection)
         top_bar.addWidget(self.selection_label, 1)
         top_bar.addWidget(self.refresh_btn)
@@ -72,9 +119,25 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
 
         self.tabs = QtWidgets.QTabWidget(container)
         self.tabs.addTab(self._build_io_tab(), "Import / Export")
+        self.tabs.setTabToolTip(
+            0,
+            "Import and export modern RMV2 (v1-8), .anim (v0-8), and Pre-Rome 2 legacy formats.",
+        )
         self.tabs.addTab(self._build_model_tab(), "Model && LODs")
+        self.tabs.setTabToolTip(
+            1,
+            "Edit Root container format/version, skeleton link, VMPF/VWM shader parameters, and LOD ladder.",
+        )
         self.tabs.addTab(self._build_mesh_tab(), "Mesh && Textures")
+        self.tabs.setTabToolTip(
+            2,
+            "Edit per-mesh format, material, texture slots, shader parameters, and viewport previews.",
+        )
         self.tabs.addTab(self._build_skeleton_tab(), "Skeleton && Settings")
+        self.tabs.setTabToolTip(
+            3,
+            "Edit skeleton/.anim export settings, event summary, unit scale conversion, and QSettings defaults.",
+        )
         root_layout.addWidget(self.tabs, 1)
 
         self.setWidget(container)
@@ -106,11 +169,20 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         except (TypeError, ValueError):
             return 1.0
 
+    def get_auto_unit_scale(self) -> bool:
+        raw = self._qsettings.value("auto_unit_scale", True)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("0", "false", "no", "off")
+        return bool(raw)
+
     def _load_preferences(self) -> None:
         self._syncing = True
         try:
             self.pref_texture_root_edit.setText(self.get_texture_root())
             self.pref_default_scale_spin.setValue(self.get_default_scale())
+            self.pref_auto_unit_check.setChecked(self.get_auto_unit_scale())
         finally:
             self._syncing = False
 
@@ -123,6 +195,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self._qsettings.setValue(
             "default_scale", float(self.pref_default_scale_spin.value())
         )
+        self._qsettings.setValue(
+            "auto_unit_scale", bool(self.pref_auto_unit_check.isChecked())
+        )
         self._qsettings.sync()
 
     # ------------------------------------------------------------------
@@ -131,14 +206,37 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
 
     def _build_io_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self)
-        layout = QtWidgets.QVBoxLayout(page)
+        scroll = QtWidgets.QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        inner = QtWidgets.QWidget(scroll)
+        layout = QtWidgets.QVBoxLayout(inner)
 
-        model_box = QtWidgets.QGroupBox("Models (.rigid_model_v2, v5-v8)", page)
+        self.io_unit_label = QtWidgets.QLabel("Scene Units: (loading...)", inner)
+        _set_tip(self.io_unit_label, metadata.FIELD_TOOLTIPS["auto_unit_scale"])
+        layout.addWidget(self.io_unit_label)
+
+        model_box = QtWidgets.QGroupBox("Models (.rigid_model_v2, v1-v3 && v5-v8)", inner)
+        _set_tip(
+            model_box,
+            "Modern and Shogun 2 RigidModel v2 import, export, and multi-root batch export.",
+        )
         m_lay = QtWidgets.QVBoxLayout(model_box)
-        self.btn_import_rmv2 = QtWidgets.QPushButton("Import .rigid_model_v2...", page)
-        self.btn_export_rmv2 = QtWidgets.QPushButton("Export .rigid_model_v2...", page)
+        self.btn_import_rmv2 = QtWidgets.QPushButton("Import .rigid_model_v2...", inner)
+        _set_tip(
+            self.btn_import_rmv2,
+            "Import a Total War .rigid_model_v2 (v1-v3 Shogun 2, or v5-v8 Rome II through Warhammer III).",
+        )
+        self.btn_export_rmv2 = QtWidgets.QPushButton("Export .rigid_model_v2...", inner)
+        _set_tip(
+            self.btn_export_rmv2,
+            "Export active Root hierarchy or selected meshes to a .rigid_model_v2 file.",
+        )
         self.btn_batch_export = QtWidgets.QPushButton(
-            "Batch Export All Scene Roots...", page
+            "Batch Export All Scene Roots...", inner
+        )
+        _set_tip(
+            self.btn_batch_export,
+            "Export every RMV2 Root helper in the scene to individual .rigid_model_v2 files.",
         )
         self.btn_import_rmv2.clicked.connect(self.action_import_rmv2)
         self.btn_export_rmv2.clicked.connect(self.action_export_rmv2)
@@ -148,30 +246,133 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         m_lay.addWidget(self.btn_batch_export)
         layout.addWidget(model_box)
 
-        anim_box = QtWidgets.QGroupBox("Skeletons && Animations (.anim, v4-v8)", page)
+        anim_box = QtWidgets.QGroupBox("Skeletons && Animations (.anim, v0-v1 && v4-v8)", inner)
+        _set_tip(
+            anim_box,
+            "Import and export Total War skeleton rigs and animation clips across Empire through Warhammer III.",
+        )
         a_lay = QtWidgets.QVBoxLayout(anim_box)
-        self.btn_import_anim = QtWidgets.QPushButton("Import .anim...", page)
-        self.btn_export_anim = QtWidgets.QPushButton("Export .anim...", page)
+        self.btn_import_anim = QtWidgets.QPushButton("Import .anim...", inner)
+        _set_tip(
+            self.btn_import_anim,
+            "Import a Total War .anim (v0/v1 Shogun 2/Empire/Napoleon or v4-v8 Rome II+).",
+        )
+        self.btn_export_anim = QtWidgets.QPushButton("Export .anim...", inner)
+        _set_tip(
+            self.btn_export_anim,
+            "Export the selected skeleton bind pose or timeline animation clip to .anim.",
+        )
         self.btn_import_anim.clicked.connect(self.action_import_anim)
         self.btn_export_anim.clicked.connect(self.action_export_anim)
         a_lay.addWidget(self.btn_import_anim)
         a_lay.addWidget(self.btn_export_anim)
         layout.addWidget(anim_box)
 
-        self.io_log = QtWidgets.QPlainTextEdit(page)
+        legacy_box = QtWidgets.QGroupBox(
+            "Pre-Rome 2 Legacy (Shogun 2, Napoleon, Empire)", inner
+        )
+        _set_tip(
+            legacy_box,
+            "Importers and exporters for Empire, Napoleon, and Shogun 2 mesh/animation containers.",
+        )
+        l_grid = QtWidgets.QGridLayout(legacy_box)
+
+        self.btn_import_arm = QtWidgets.QPushButton("Import ARM / Rigid...", inner)
+        _set_tip(
+            self.btn_import_arm,
+            "Import .animatable_rigid_model or static .rigid_model (v0-v5).",
+        )
+        self.btn_export_arm = QtWidgets.QPushButton("Export ARM / Rigid...", inner)
+        _set_tip(
+            self.btn_export_arm,
+            "Export .animatable_rigid_model (bone-parented) or .rigid_model (static bounding box).",
+        )
+        self.btn_import_vmpf = QtWidgets.QPushButton("Import VMPF...", inner)
+        _set_tip(
+            self.btn_import_vmpf,
+            "Import Shogun 2 .variant_part_mesh unit part (skinned or rigid/named library).",
+        )
+        self.btn_export_vmpf = QtWidgets.QPushButton("Export VMPF...", inner)
+        _set_tip(
+            self.btn_export_vmpf,
+            "Export Shogun 2 .variant_part_mesh (bone-local skinned, rigid LODs, or named library).",
+        )
+        self.btn_import_vwm = QtWidgets.QPushButton("Import VWM...", inner)
+        _set_tip(
+            self.btn_import_vwm,
+            "Import Empire / Napoleon .variant_weighted_mesh (merges companion _lodN files and attachments).",
+        )
+        self.btn_export_vwm = QtWidgets.QPushButton("Export VWM...", inner)
+        _set_tip(
+            self.btn_export_vwm,
+            "Export Empire / Napoleon .variant_weighted_mesh (up to 8 bone influences + rigid ARM attachments).",
+        )
+        self.btn_import_rma = QtWidgets.QPushButton("Import RMA...", inner)
+        _set_tip(
+            self.btn_import_rma,
+            "Import .rigid_model_animation (ARM rigid pieces plus embedded headerless .anim skeleton/clip).",
+        )
+        self.btn_export_rma = QtWidgets.QPushButton("Export RMA...", inner)
+        _set_tip(
+            self.btn_export_rma,
+            "Export .rigid_model_animation (ARM rigid pieces plus embedded headerless .anim clip).",
+        )
+
+        self.btn_import_arm.clicked.connect(self.action_import_arm)
+        self.btn_export_arm.clicked.connect(self.action_export_arm)
+        self.btn_import_vmpf.clicked.connect(self.action_import_vmpf)
+        self.btn_export_vmpf.clicked.connect(self.action_export_vmpf)
+        self.btn_import_vwm.clicked.connect(self.action_import_vwm)
+        self.btn_export_vwm.clicked.connect(self.action_export_vwm)
+        self.btn_import_rma.clicked.connect(self.action_import_rma)
+        self.btn_export_rma.clicked.connect(self.action_export_rma)
+
+        l_grid.addWidget(self.btn_import_arm, 0, 0)
+        l_grid.addWidget(self.btn_export_arm, 0, 1)
+        l_grid.addWidget(self.btn_import_vmpf, 1, 0)
+        l_grid.addWidget(self.btn_export_vmpf, 1, 1)
+        l_grid.addWidget(self.btn_import_vwm, 2, 0)
+        l_grid.addWidget(self.btn_export_vwm, 2, 1)
+        l_grid.addWidget(self.btn_import_rma, 3, 0)
+        l_grid.addWidget(self.btn_export_rma, 3, 1)
+        layout.addWidget(legacy_box)
+
+        self.io_log = QtWidgets.QPlainTextEdit(inner)
         self.io_log.setReadOnly(True)
+        self.io_log.setMinimumHeight(100)
         self.io_log.setPlaceholderText("Import / export summary and warnings appear here.")
+        _set_tip(self.io_log, "Operation log showing imported/exported counts and validation warnings.")
         layout.addWidget(self.io_log, 1)
+
+        scroll.setWidget(inner)
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
         return page
 
     def _build_model_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self)
-        layout = QtWidgets.QVBoxLayout(page)
+        scroll = QtWidgets.QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        inner = QtWidgets.QWidget(scroll)
+        layout = QtWidgets.QVBoxLayout(inner)
 
         btn_row = QtWidgets.QHBoxLayout()
-        self.btn_new_root = QtWidgets.QPushButton("New RMV2 Root", page)
-        self.btn_new_lod = QtWidgets.QPushButton("Add LOD Dummy", page)
-        self.btn_isolate_lod = QtWidgets.QPushButton("Show Only Best LOD", page)
+        self.btn_new_root = QtWidgets.QPushButton("New RMV2 Root", inner)
+        _set_tip(
+            self.btn_new_root,
+            "Create a new Total War Root Dummy helper and LOD0 child layer.",
+        )
+        self.btn_new_lod = QtWidgets.QPushButton("Add LOD Dummy", inner)
+        _set_tip(
+            self.btn_new_lod,
+            "Add the next LOD Dummy helper and matching layer under the active Root.",
+        )
+        self.btn_isolate_lod = QtWidgets.QPushButton("Show Only Best LOD", inner)
+        _set_tip(
+            self.btn_isolate_lod,
+            "Show only the most detailed LOD level (LOD0) and hide coarser LODs.",
+        )
         self.btn_new_root.clicked.connect(self.action_new_root)
         self.btn_new_lod.clicked.connect(self.action_new_lod)
         self.btn_isolate_lod.clicked.connect(self.action_isolate_best_lod)
@@ -181,25 +382,131 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         layout.addLayout(btn_row)
 
         form = QtWidgets.QFormLayout()
-        self.root_name_label = QtWidgets.QLabel("(none)", page)
-        form.addRow("Active Root:", self.root_name_label)
+        self.root_name_label = QtWidgets.QLabel("(none)", inner)
+        _add_row(form, "Active Root:", self.root_name_label, "Active Total War asset Root helper in the scene.")
 
-        self.root_version_combo = QtWidgets.QComboBox(page)
-        for ver in metadata.RMV2_VERSIONS:
-            self.root_version_combo.addItem(f"Version {ver}", ver)
+        self.root_container_combo = QtWidgets.QComboBox(inner)
+        _populate_combo(self.root_container_combo, metadata.CONTAINER_ITEMS)
+        self.root_container_combo.currentIndexChanged.connect(self._on_container_changed)
+        lbl_c = _add_row(
+            form,
+            "Container Format:",
+            self.root_container_combo,
+            metadata.FIELD_TOOLTIPS["container"],
+        )
+        self._root_form_rows["container"] = (lbl_c, self.root_container_combo)
+
+        self.root_version_combo = QtWidgets.QComboBox(inner)
+        _populate_combo(self.root_version_combo, metadata.RMV2_VERSION_ITEMS)
         self.root_version_combo.currentIndexChanged.connect(self._on_root_edited)
-        form.addRow("RMV2 Version:", self.root_version_combo)
+        lbl_v = _add_row(
+            form,
+            "Format Version:",
+            self.root_version_combo,
+            metadata.FIELD_TOOLTIPS["version"],
+        )
+        self._root_form_rows["version"] = (lbl_v, self.root_version_combo)
 
-        self.root_skel_edit = QtWidgets.QLineEdit(page)
+        self.root_skel_edit = QtWidgets.QLineEdit(inner)
         self.root_skel_edit.editingFinished.connect(self._on_root_edited)
-        form.addRow("Skeleton Name:", self.root_skel_edit)
+        lbl_s = _add_row(
+            form,
+            "Skeleton Name:",
+            self.root_skel_edit,
+            metadata.FIELD_TOOLTIPS["skeleton_name"],
+        )
+        self._root_form_rows["skeleton_name"] = (lbl_s, self.root_skel_edit)
 
-        self.root_ap_count_label = QtWidgets.QLabel("0", page)
-        form.addRow("Attachment Points:", self.root_ap_count_label)
+        self.root_ap_count_label = QtWidgets.QLabel("0", inner)
+        lbl_ap = _add_row(
+            form,
+            "Attachment Points:",
+            self.root_ap_count_label,
+            "Number of RMV2 v5+ attachment points preserved on the active Root helper.",
+        )
+        self._root_form_rows["attach_points"] = (lbl_ap, self.root_ap_count_label)
+
+        self.root_has_attach_check = QtWidgets.QCheckBox(
+            "Write VMPF Trailer Attachment", inner
+        )
+        self.root_has_attach_check.toggled.connect(self._on_root_edited)
+        lbl_ha = _add_row(
+            form,
+            "Trailer Attach:",
+            self.root_has_attach_check,
+            metadata.FIELD_TOOLTIPS["has_attachment"],
+        )
+        self._root_form_rows["has_attachment"] = (lbl_ha, self.root_has_attach_check)
+
         layout.addLayout(form)
 
-        layout.addWidget(QtWidgets.QLabel("LODs under Active Root:", page))
-        self.lod_table = QtWidgets.QTableWidget(0, 4, page)
+        # VMPF v3 Root Material Names
+        self.root_mat_names_group = QtWidgets.QGroupBox("Root Material Set Names (VMPF v3)", inner)
+        _set_tip(self.root_mat_names_group, metadata.FIELD_TOOLTIPS["material_names"])
+        rmn_form = QtWidgets.QFormLayout(self.root_mat_names_group)
+        self.root_mat_name_edits: list[QtWidgets.QLineEdit] = []
+        for idx in range(3):
+            ed = QtWidgets.QLineEdit(self.root_mat_names_group)
+            ed.editingFinished.connect(self._on_root_edited)
+            _add_row(rmn_form, f"Material Name {idx + 1}:", ed, metadata.FIELD_TOOLTIPS["material_names"])
+            self.root_mat_name_edits.append(ed)
+        layout.addWidget(self.root_mat_names_group)
+
+        # VMPF / VWM Root Shader Parameters
+        self.root_params_group = QtWidgets.QGroupBox("Root Shader Parameters (VMPF / VWM)", inner)
+        _set_tip(self.root_params_group, metadata.FIELD_TOOLTIPS["shader_params"])
+        rp_lay = QtWidgets.QVBoxLayout(self.root_params_group)
+        rp_hdr = QtWidgets.QHBoxLayout()
+        self.btn_root_param_add_f = QtWidgets.QPushButton("+ Float", self.root_params_group)
+        self.btn_root_param_add_v = QtWidgets.QPushButton("+ Vec4", self.root_params_group)
+        self.btn_root_param_remove = QtWidgets.QPushButton("Remove", self.root_params_group)
+        self.btn_root_param_defaults = QtWidgets.QPushButton("Defaults", self.root_params_group)
+        _set_tip(self.btn_root_param_add_f, "Append a named scalar float shader parameter.")
+        _set_tip(self.btn_root_param_add_v, "Append a named 4-component float vector shader parameter.")
+        _set_tip(self.btn_root_param_remove, "Remove the selected shader parameter row.")
+        _set_tip(self.btn_root_param_defaults, "Populate vanilla default shader parameters.")
+        self.btn_root_param_add_f.clicked.connect(lambda: self._on_add_shader_param(is_root=True, kind="FLOAT"))
+        self.btn_root_param_add_v.clicked.connect(lambda: self._on_add_shader_param(is_root=True, kind="VEC4"))
+        self.btn_root_param_remove.clicked.connect(lambda: self._on_remove_shader_param(is_root=True))
+        self.btn_root_param_defaults.clicked.connect(lambda: self._on_default_shader_params(is_root=True))
+        for btn in (
+            self.btn_root_param_add_f,
+            self.btn_root_param_add_v,
+            self.btn_root_param_remove,
+            self.btn_root_param_defaults,
+        ):
+            rp_hdr.addWidget(btn)
+        rp_lay.addLayout(rp_hdr)
+
+        self.root_params_table = QtWidgets.QTableWidget(0, 3, self.root_params_group)
+        self.root_params_table.setHorizontalHeaderLabels(["Name", "Kind", "Value"])
+        self.root_params_table.horizontalHeader().setSectionResizeMode(
+            2, QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.root_params_table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.root_params_table.setMinimumHeight(110)
+        self._set_header_tooltips(
+            self.root_params_table,
+            [
+                "Shader parameter identifier (e.g. light_scale, specfactor).",
+                "Parameter data type (FLOAT scalar or VEC4 four floats).",
+                "Float scalar or 4 comma-separated floats for VEC4.",
+            ],
+        )
+        self.root_params_table.itemChanged.connect(lambda _it: self._save_shader_params(is_root=True))
+        rp_lay.addWidget(self.root_params_table)
+        layout.addWidget(self.root_params_group)
+
+        # LOD table section
+        self.lod_section_group = QtWidgets.QGroupBox("LODs under Active Root", inner)
+        _set_tip(
+            self.lod_section_group,
+            "Ordered LOD levels under the active Root helper. Edit Level, Camera Distance, and Quality directly.",
+        )
+        lod_lay = QtWidgets.QVBoxLayout(self.lod_section_group)
+        self.lod_table = QtWidgets.QTableWidget(0, 4, self.lod_section_group)
         self.lod_table.setHorizontalHeaderLabels(
             ["LOD", "Level", "Camera Dist", "Quality"]
         )
@@ -209,8 +516,24 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.lod_table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
         )
+        self.lod_table.setMinimumHeight(110)
+        self._set_header_tooltips(
+            self.lod_table,
+            [
+                "LOD Dummy helper node name.",
+                "Integer LOD level index written into RMV2 / VMPF / VWM.",
+                "Camera switch-out distance in metres (RMV2).",
+                "Quality tier flag written into RMV2 v7+ LOD headers.",
+            ],
+        )
         self.lod_table.itemChanged.connect(self._on_lod_item_changed)
-        layout.addWidget(self.lod_table, 1)
+        lod_lay.addWidget(self.lod_table)
+        layout.addWidget(self.lod_section_group, 1)
+
+        scroll.setWidget(inner)
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
         return page
 
     def _build_mesh_tab(self) -> QtWidgets.QWidget:
@@ -220,69 +543,130 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         inner = QtWidgets.QWidget(scroll)
         layout = QtWidgets.QVBoxLayout(inner)
 
-        form = QtWidgets.QFormLayout()
+        top_mesh_row = QtWidgets.QHBoxLayout()
         self.mesh_node_label = QtWidgets.QLabel("(no mesh selected)", inner)
-        form.addRow("Selected Mesh:", self.mesh_node_label)
+        _set_tip(self.mesh_node_label, "Active mesh node whose metadata is shown below.")
+        self.btn_copy_settings = QtWidgets.QPushButton("Copy Settings to Selected", inner)
+        _set_tip(self.btn_copy_settings, metadata.FIELD_TOOLTIPS["copy_settings"])
+        self.btn_copy_settings.clicked.connect(self.action_copy_mesh_settings)
+        top_mesh_row.addWidget(self.mesh_node_label, 1)
+        top_mesh_row.addWidget(self.btn_copy_settings)
+        layout.addLayout(top_mesh_row)
+
+        form = QtWidgets.QFormLayout()
 
         self.mesh_model_name_edit = QtWidgets.QLineEdit(inner)
         self.mesh_model_name_edit.editingFinished.connect(self._on_mesh_edited)
-        form.addRow("Model Name:", self.mesh_model_name_edit)
+        lbl = _add_row(form, "Model Name:", self.mesh_model_name_edit, metadata.FIELD_TOOLTIPS["model_name"])
+        self._mesh_form_rows["model_name"] = (lbl, self.mesh_model_name_edit)
 
         self.mesh_vfmt_combo = QtWidgets.QComboBox(inner)
-        for key, label, tip in metadata.VERTEX_FORMAT_ITEMS:
-            idx = self.mesh_vfmt_combo.count()
-            self.mesh_vfmt_combo.addItem(label, key)
-            self.mesh_vfmt_combo.setItemData(idx, tip, QtCore.Qt.ItemDataRole.ToolTipRole)
+        _populate_combo(self.mesh_vfmt_combo, metadata.VERTEX_FORMAT_ITEMS)
         self.mesh_vfmt_combo.currentIndexChanged.connect(self._on_mesh_edited)
-        form.addRow("Vertex Format:", self.mesh_vfmt_combo)
+        lbl = _add_row(form, "Vertex Format:", self.mesh_vfmt_combo, metadata.FIELD_TOOLTIPS["vertex_format"])
+        self._mesh_form_rows["vertex_format"] = (lbl, self.mesh_vfmt_combo)
 
         self.mesh_mat_id_combo = QtWidgets.QComboBox(inner)
-        for key, label, tip in metadata.MATERIAL_ID_ITEMS:
-            idx = self.mesh_mat_id_combo.count()
-            self.mesh_mat_id_combo.addItem(label, key)
-            self.mesh_mat_id_combo.setItemData(
-                idx, tip, QtCore.Qt.ItemDataRole.ToolTipRole
-            )
+        _populate_combo(self.mesh_mat_id_combo, metadata.MATERIAL_ID_ITEMS)
         self.mesh_mat_id_combo.currentIndexChanged.connect(self._on_mesh_edited)
-        form.addRow("Material ID:", self.mesh_mat_id_combo)
+        lbl = _add_row(form, "Material ID:", self.mesh_mat_id_combo, metadata.FIELD_TOOLTIPS["material_id"])
+        self._mesh_form_rows["material_id"] = (lbl, self.mesh_mat_id_combo)
 
         self.mesh_mat_raw_spin = QtWidgets.QSpinBox(inner)
         self.mesh_mat_raw_spin.setRange(0, 65535)
         self.mesh_mat_raw_spin.valueChanged.connect(self._on_mesh_edited)
-        form.addRow("Raw Material ID:", self.mesh_mat_raw_spin)
+        lbl = _add_row(
+            form,
+            "Raw Material ID:",
+            self.mesh_mat_raw_spin,
+            metadata.FIELD_TOOLTIPS["material_id_raw"],
+        )
+        self._mesh_form_rows["material_id_raw"] = (lbl, self.mesh_mat_raw_spin)
 
         self.mesh_alpha_combo = QtWidgets.QComboBox(inner)
-        for key, label, _ in metadata.ALPHA_MODE_ITEMS:
-            self.mesh_alpha_combo.addItem(label, key)
+        _populate_combo(self.mesh_alpha_combo, metadata.ALPHA_MODE_ITEMS)
         self.mesh_alpha_combo.currentIndexChanged.connect(self._on_mesh_edited)
-        form.addRow("Alpha Mode:", self.mesh_alpha_combo)
+        lbl = _add_row(form, "Alpha Mode:", self.mesh_alpha_combo, metadata.FIELD_TOOLTIPS["alpha_mode"])
+        self._mesh_form_rows["alpha_mode"] = (lbl, self.mesh_alpha_combo)
+
+        self.mesh_render_flag_spin = QtWidgets.QSpinBox(inner)
+        self.mesh_render_flag_spin.setRange(0, 65535)
+        self.mesh_render_flag_spin.valueChanged.connect(self._on_mesh_edited)
+        lbl = _add_row(
+            form,
+            "Render Flag:",
+            self.mesh_render_flag_spin,
+            metadata.FIELD_TOOLTIPS["render_flag"],
+        )
+        self._mesh_form_rows["render_flag"] = (lbl, self.mesh_render_flag_spin)
 
         self.mesh_shader_edit = QtWidgets.QLineEdit(inner)
         self.mesh_shader_edit.editingFinished.connect(self._on_mesh_edited)
-        form.addRow("Shader Name:", self.mesh_shader_edit)
+        lbl = _add_row(form, "Shader Name:", self.mesh_shader_edit, metadata.FIELD_TOOLTIPS["shader_name"])
+        self._mesh_form_rows["shader_name"] = (lbl, self.mesh_shader_edit)
 
         self.mesh_tex_dir_edit = QtWidgets.QLineEdit(inner)
         self.mesh_tex_dir_edit.editingFinished.connect(self._on_mesh_edited)
-        form.addRow("Texture Directory:", self.mesh_tex_dir_edit)
+        lbl = _add_row(
+            form,
+            "Texture Directory:",
+            self.mesh_tex_dir_edit,
+            metadata.FIELD_TOOLTIPS["texture_directory"],
+        )
+        self._mesh_form_rows["texture_directory"] = (lbl, self.mesh_tex_dir_edit)
+
+        self.mesh_filters_edit = QtWidgets.QLineEdit(inner)
+        self.mesh_filters_edit.editingFinished.connect(self._on_mesh_edited)
+        lbl = _add_row(form, "Filters:", self.mesh_filters_edit, metadata.FIELD_TOOLTIPS["filters"])
+        self._mesh_form_rows["filters"] = (lbl, self.mesh_filters_edit)
 
         self.mesh_matrix_idx_spin = QtWidgets.QSpinBox(inner)
         self.mesh_matrix_idx_spin.setRange(-1, 65535)
         self.mesh_matrix_idx_spin.valueChanged.connect(self._on_mesh_edited)
-        form.addRow("Matrix Index:", self.mesh_matrix_idx_spin)
+        lbl = _add_row(form, "Matrix / Bone Index:", self.mesh_matrix_idx_spin, metadata.FIELD_TOOLTIPS["matrix_index"])
+        self._mesh_form_rows["matrix_index"] = (lbl, self.mesh_matrix_idx_spin)
 
         self.mesh_parent_matrix_idx_spin = QtWidgets.QSpinBox(inner)
         self.mesh_parent_matrix_idx_spin.setRange(-1, 65535)
         self.mesh_parent_matrix_idx_spin.valueChanged.connect(self._on_mesh_edited)
-        form.addRow("Parent Matrix Index:", self.mesh_parent_matrix_idx_spin)
+        lbl = _add_row(
+            form,
+            "Parent Matrix Index:",
+            self.mesh_parent_matrix_idx_spin,
+            metadata.FIELD_TOOLTIPS["parent_matrix_index"],
+        )
+        self._mesh_form_rows["parent_matrix_index"] = (lbl, self.mesh_parent_matrix_idx_spin)
 
         layout.addLayout(form)
 
+        # Per-mesh Material Names (VMPF Rigid / Named library)
+        self.mesh_mat_names_group = QtWidgets.QGroupBox("Part Material Names (VMPF Rigid)", inner)
+        _set_tip(self.mesh_mat_names_group, metadata.FIELD_TOOLTIPS["material_names"])
+        mmn_form = QtWidgets.QFormLayout(self.mesh_mat_names_group)
+        self.mesh_mat_name_edits: list[QtWidgets.QLineEdit] = []
+        for idx in range(3):
+            ed = QtWidgets.QLineEdit(self.mesh_mat_names_group)
+            ed.editingFinished.connect(self._on_mesh_edited)
+            _add_row(mmn_form, f"Material {idx + 1}:", ed, metadata.FIELD_TOOLTIPS["material_names"])
+            self.mesh_mat_name_edits.append(ed)
+        layout.addWidget(self.mesh_mat_names_group)
+
+        # Texture slots section
+        self.mesh_tex_group = QtWidgets.QGroupBox("Texture Slots", inner)
+        _set_tip(self.mesh_tex_group, metadata.FIELD_TOOLTIPS["textures"])
+        tex_lay = QtWidgets.QVBoxLayout(self.mesh_tex_group)
         tex_header = QtWidgets.QHBoxLayout()
-        tex_header.addWidget(QtWidgets.QLabel("RMV2 Texture Slots:", inner), 1)
-        self.btn_tex_add = QtWidgets.QPushButton("Add", inner)
-        self.btn_tex_remove = QtWidgets.QPushButton("Remove", inner)
-        self.btn_tex_defaults = QtWidgets.QPushButton("Defaults", inner)
-        self.btn_tex_preview = QtWidgets.QPushButton("Rebuild Preview", inner)
+        self.btn_tex_add = QtWidgets.QPushButton("Add", self.mesh_tex_group)
+        self.btn_tex_remove = QtWidgets.QPushButton("Remove", self.mesh_tex_group)
+        self.btn_tex_defaults = QtWidgets.QPushButton("Defaults", self.mesh_tex_group)
+        self.btn_tex_preview = QtWidgets.QPushButton("Rebuild Preview", self.mesh_tex_group)
+        _set_tip(self.btn_tex_add, "Append a texture slot to this mesh.")
+        _set_tip(self.btn_tex_remove, "Remove the selected texture slot row.")
+        _set_tip(self.btn_tex_defaults, "Populate standard placeholder texture slots for this container.")
+        _set_tip(
+            self.btn_tex_preview,
+            "Build/update the 3ds Max PhysicalMaterial viewport preview using Texture Root Dir.",
+        )
         self.btn_tex_add.clicked.connect(self._on_add_texture_slot)
         self.btn_tex_remove.clicked.connect(self._on_remove_texture_slot)
         self.btn_tex_defaults.clicked.connect(self._on_populate_default_textures)
@@ -294,9 +678,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.btn_tex_preview,
         ):
             tex_header.addWidget(btn)
-        layout.addLayout(tex_header)
+        tex_lay.addLayout(tex_header)
 
-        self.tex_table = QtWidgets.QTableWidget(0, 3, inner)
+        self.tex_table = QtWidgets.QTableWidget(0, 3, self.mesh_tex_group)
         self.tex_table.setHorizontalHeaderLabels(["Type", "Raw ID", "Pack Path"])
         self.tex_table.horizontalHeader().setSectionResizeMode(
             2, QtWidgets.QHeaderView.ResizeMode.Stretch
@@ -304,9 +688,67 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.tex_table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
         )
+        self.tex_table.setMinimumHeight(110)
+        self._set_header_tooltips(
+            self.tex_table,
+            [
+                "TextureType slot role (BaseColour, Normal, MaterialMap, Diffuse, Gloss, etc.).",
+                "Numeric TextureType integer written in binary.",
+                "Pack-relative DDS texture path or ARM texture set name.",
+            ],
+        )
         self.tex_table.itemChanged.connect(self._on_texture_item_changed)
-        layout.addWidget(self.tex_table, 1)
+        tex_lay.addWidget(self.tex_table)
+        layout.addWidget(self.mesh_tex_group)
 
+        # Per-mesh Shader Parameters (ARM v4+ / VWM Rigid Attachments)
+        self.mesh_params_group = QtWidgets.QGroupBox("Mesh Shader Parameters (ARM v4+)", inner)
+        _set_tip(self.mesh_params_group, metadata.FIELD_TOOLTIPS["shader_params"])
+        mp_lay = QtWidgets.QVBoxLayout(self.mesh_params_group)
+        mp_hdr = QtWidgets.QHBoxLayout()
+        self.btn_mesh_param_add_f = QtWidgets.QPushButton("+ Float", self.mesh_params_group)
+        self.btn_mesh_param_add_v = QtWidgets.QPushButton("+ Vec4", self.mesh_params_group)
+        self.btn_mesh_param_remove = QtWidgets.QPushButton("Remove", self.mesh_params_group)
+        self.btn_mesh_param_defaults = QtWidgets.QPushButton("Defaults", self.mesh_params_group)
+        _set_tip(self.btn_mesh_param_add_f, "Append a named float shader parameter to this mesh.")
+        _set_tip(self.btn_mesh_param_add_v, "Append a named vec4 shader parameter to this mesh.")
+        _set_tip(self.btn_mesh_param_remove, "Remove the selected shader parameter row.")
+        _set_tip(self.btn_mesh_param_defaults, "Populate vanilla default ARM/Rigid shader parameters.")
+        self.btn_mesh_param_add_f.clicked.connect(lambda: self._on_add_shader_param(is_root=False, kind="FLOAT"))
+        self.btn_mesh_param_add_v.clicked.connect(lambda: self._on_add_shader_param(is_root=False, kind="VEC4"))
+        self.btn_mesh_param_remove.clicked.connect(lambda: self._on_remove_shader_param(is_root=False))
+        self.btn_mesh_param_defaults.clicked.connect(lambda: self._on_default_shader_params(is_root=False))
+        for btn in (
+            self.btn_mesh_param_add_f,
+            self.btn_mesh_param_add_v,
+            self.btn_mesh_param_remove,
+            self.btn_mesh_param_defaults,
+        ):
+            mp_hdr.addWidget(btn)
+        mp_lay.addLayout(mp_hdr)
+
+        self.mesh_params_table = QtWidgets.QTableWidget(0, 3, self.mesh_params_group)
+        self.mesh_params_table.setHorizontalHeaderLabels(["Name", "Kind", "Value"])
+        self.mesh_params_table.horizontalHeader().setSectionResizeMode(
+            2, QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.mesh_params_table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.mesh_params_table.setMinimumHeight(110)
+        self._set_header_tooltips(
+            self.mesh_params_table,
+            [
+                "Shader parameter identifier (e.g. light_scale, specfactor).",
+                "Parameter data type (FLOAT or VEC4).",
+                "Scalar float or 4 comma-separated floats.",
+            ],
+        )
+        self.mesh_params_table.itemChanged.connect(lambda _it: self._save_shader_params(is_root=False))
+        mp_lay.addWidget(self.mesh_params_table)
+        layout.addWidget(self.mesh_params_group)
+
+        layout.addStretch(1)
         scroll.setWidget(inner)
         outer = QtWidgets.QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -315,69 +757,141 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
 
     def _build_skeleton_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self)
-        layout = QtWidgets.QVBoxLayout(page)
+        scroll = QtWidgets.QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        inner = QtWidgets.QWidget(scroll)
+        layout = QtWidgets.QVBoxLayout(inner)
 
-        skel_box = QtWidgets.QGroupBox("Active Skeleton (.anim metadata)", page)
+        skel_box = QtWidgets.QGroupBox("Active Skeleton (.anim metadata)", inner)
+        _set_tip(skel_box, "Inspect and edit metadata stored on the active Total War skeleton.")
         sform = QtWidgets.QFormLayout(skel_box)
-        self.skel_node_label = QtWidgets.QLabel("(none)", page)
-        sform.addRow("Skeleton Node:", self.skel_node_label)
+        self.skel_node_label = QtWidgets.QLabel("(none)", inner)
+        _add_row(sform, "Skeleton Node:", self.skel_node_label, "Active Skeleton Dummy node.")
 
-        self.skel_name_edit = QtWidgets.QLineEdit(page)
+        self.skel_name_edit = QtWidgets.QLineEdit(inner)
         self.skel_name_edit.editingFinished.connect(self._on_skeleton_edited)
-        sform.addRow("Skeleton Name:", self.skel_name_edit)
+        _add_row(sform, "Skeleton Name:", self.skel_name_edit, metadata.FIELD_TOOLTIPS["skeleton_name"])
 
-        self.skel_anim_ver_combo = QtWidgets.QComboBox(page)
-        for ver in metadata.ANIM_VERSIONS:
-            self.skel_anim_ver_combo.addItem(f"Version {ver}", ver)
+        self.skel_anim_ver_combo = QtWidgets.QComboBox(inner)
+        _populate_combo(self.skel_anim_ver_combo, metadata.ANIM_VERSION_ITEMS)
         self.skel_anim_ver_combo.currentIndexChanged.connect(self._on_skeleton_edited)
-        sform.addRow("Anim Version:", self.skel_anim_ver_combo)
+        _add_row(sform, "Anim Version:", self.skel_anim_ver_combo, metadata.FIELD_TOOLTIPS["anim_version"])
 
-        self.skel_fps_spin = QtWidgets.QDoubleSpinBox(page)
+        self.skel_header_type_combo = QtWidgets.QComboBox(inner)
+        _populate_combo(self.skel_header_type_combo, metadata.ANIM_HEADER_TYPE_ITEMS)
+        self.skel_header_type_combo.currentIndexChanged.connect(self._on_skeleton_edited)
+        _add_row(
+            sform,
+            "Header Type:",
+            self.skel_header_type_combo,
+            metadata.FIELD_TOOLTIPS["anim_header_type"],
+        )
+
+        self.skel_fps_spin = QtWidgets.QDoubleSpinBox(inner)
         self.skel_fps_spin.setRange(1.0, 240.0)
         self.skel_fps_spin.setValue(20.0)
         self.skel_fps_spin.valueChanged.connect(self._on_skeleton_edited)
-        sform.addRow("Anim FPS:", self.skel_fps_spin)
+        _add_row(sform, "Anim FPS:", self.skel_fps_spin, metadata.FIELD_TOOLTIPS["anim_fps"])
 
-        self.skel_flags_edit = QtWidgets.QLineEdit(page)
+        self.skel_flags_edit = QtWidgets.QLineEdit(inner)
         self.skel_flags_edit.setPlaceholderText("Comma-separated v7+ bone flags")
         self.skel_flags_edit.editingFinished.connect(self._on_skeleton_edited)
-        sform.addRow("Anim Flags:", self.skel_flags_edit)
+        _add_row(sform, "Anim Flags:", self.skel_flags_edit, metadata.FIELD_TOOLTIPS["anim_flags"])
 
-        self.skel_bone_count_label = QtWidgets.QLabel("0", page)
-        sform.addRow("Bones:", self.skel_bone_count_label)
+        self.skel_bone_count_label = QtWidgets.QLabel("0", inner)
+        _add_row(sform, "Bones:", self.skel_bone_count_label, "Total bone count in active skeleton hierarchy.")
+
+        self.skel_events_label = QtWidgets.QLabel("(none)", inner)
+        self.skel_events_label.setWordWrap(True)
+        _add_row(
+            sform,
+            "Anim Events:",
+            self.skel_events_label,
+            "Preserved animation event markers (e.g. Shogun 2 FIRE_TIME events).",
+        )
         layout.addWidget(skel_box)
 
-        pref_box = QtWidgets.QGroupBox("Tool Settings (persisted via QSettings)", page)
+        pref_box = QtWidgets.QGroupBox("Tool Settings (persisted via QSettings)", inner)
+        _set_tip(pref_box, "Default unit scale and texture path settings saved across 3ds Max sessions.")
         pform = QtWidgets.QFormLayout(pref_box)
 
+        self.pref_unit_summary_label = QtWidgets.QLabel("", inner)
+        _add_row(
+            pform,
+            "Scene Units:",
+            self.pref_unit_summary_label,
+            metadata.FIELD_TOOLTIPS["auto_unit_scale"],
+        )
+
+        self.pref_auto_unit_check = QtWidgets.QCheckBox(
+            "Auto-convert Units (Metres <-> 3ds Max System Units)", inner
+        )
+        self.pref_auto_unit_check.setChecked(True)
+        _set_tip(self.pref_auto_unit_check, metadata.FIELD_TOOLTIPS["auto_unit_scale"])
+        self.pref_auto_unit_check.toggled.connect(self._save_preferences)
+        pform.addRow("", self.pref_auto_unit_check)
+
         tex_row = QtWidgets.QHBoxLayout()
-        self.pref_texture_root_edit = QtWidgets.QLineEdit(page)
+        self.pref_texture_root_edit = QtWidgets.QLineEdit(inner)
         self.pref_texture_root_edit.editingFinished.connect(self._save_preferences)
-        self.pref_texture_root_btn = QtWidgets.QPushButton("Browse...", page)
+        self.pref_texture_root_btn = QtWidgets.QPushButton("Browse...", inner)
+        _set_tip(self.pref_texture_root_edit, metadata.FIELD_TOOLTIPS["texture_root"])
+        _set_tip(self.pref_texture_root_btn, "Choose your extracted Total War 'data/' texture folder.")
         self.pref_texture_root_btn.clicked.connect(self._browse_pref_texture_root)
         tex_row.addWidget(self.pref_texture_root_edit, 1)
         tex_row.addWidget(self.pref_texture_root_btn)
-        pform.addRow("Texture Root Dir:", tex_row)
+        _add_row(pform, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
 
-        self.pref_default_scale_spin = QtWidgets.QDoubleSpinBox(page)
-        self.pref_default_scale_spin.setRange(0.001, 1000.0)
+        self.pref_default_scale_spin = QtWidgets.QDoubleSpinBox(inner)
+        self.pref_default_scale_spin.setRange(0.0001, 1000.0)
         self.pref_default_scale_spin.setDecimals(4)
         self.pref_default_scale_spin.setSingleStep(0.1)
         self.pref_default_scale_spin.valueChanged.connect(self._save_preferences)
-        pform.addRow("Default Scale:", self.pref_default_scale_spin)
+        _add_row(
+            pform,
+            "Default Scale:",
+            self.pref_default_scale_spin,
+            metadata.FIELD_TOOLTIPS["global_scale"],
+        )
         layout.addWidget(pref_box)
 
-        dep_box = QtWidgets.QGroupBox("Runtime Diagnostics", page)
+        dep_box = QtWidgets.QGroupBox("Runtime Diagnostics", inner)
+        _set_tip(dep_box, "Installed Python runtime libraries detected inside 3ds Max / test environment.")
         d_lay = QtWidgets.QVBoxLayout(dep_box)
         ok, msgs = check_runtime_dependencies()
         status = "OK" if ok else "MISSING DEPENDENCIES"
-        self.diag_label = QtWidgets.QLabel(f"{status}: " + ", ".join(msgs), page)
+        self.diag_label = QtWidgets.QLabel(f"{status}: " + ", ".join(msgs), inner)
         self.diag_label.setWordWrap(True)
+        _set_tip(self.diag_label, "Detected NumPy, PySide6, and shiboken6 versions.")
         d_lay.addWidget(self.diag_label)
         layout.addWidget(dep_box)
 
         layout.addStretch(1)
+        scroll.setWidget(inner)
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
         return page
+
+    @staticmethod
+    def _set_header_tooltips(table: QtWidgets.QTableWidget, tips: list[str]) -> None:
+        for col, tip in enumerate(tips):
+            it = table.horizontalHeaderItem(col)
+            if it is not None and tip:
+                it.setToolTip(tip)
+
+    @staticmethod
+    def _set_row_visible(
+        rows: dict[str, tuple[QtWidgets.QLabel, QtWidgets.QWidget]],
+        key: str,
+        visible: bool,
+    ) -> None:
+        pair = rows.get(key)
+        if pair is None:
+            return
+        lbl, widget = pair
+        lbl.setVisible(visible)
+        widget.setVisible(visible)
 
     def _browse_pref_texture_root(self) -> None:
         chosen = QtWidgets.QFileDialog.getExistingDirectory(
@@ -390,6 +904,15 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
     # ------------------------------------------------------------------
     # Refresh & selection sync
     # ------------------------------------------------------------------
+
+    def _refresh_unit_labels(self) -> None:
+        try:
+            u_type, u_scale = self.backend.get_system_unit_info()
+            text = math3d.format_system_unit_summary(u_type, u_scale)
+        except (RuntimeError, AttributeError, ValueError, TypeError):
+            text = "1 Unit = 1 Meters (1 m = 1 units)"
+        self.io_unit_label.setText(f"Scene Units: {text}")
+        self.pref_unit_summary_label.setText(text)
 
     def refresh_from_selection(self) -> None:
         """Synchronize UI widgets with current backend selection."""
@@ -426,38 +949,95 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
 
         self._syncing = True
         try:
+            self._refresh_unit_labels()
             self._populate_root_widgets()
             self._populate_mesh_widgets()
             self._populate_skeleton_widgets()
         finally:
             self._syncing = False
 
+    def _sync_root_version_combo(self, container: str, version: int) -> None:
+        items = metadata.version_items_for_container(container)
+        _populate_combo(self.root_version_combo, items)
+        v_idx = self.root_version_combo.findData(
+            int(version), QtCore.Qt.ItemDataRole.UserRole
+        )
+        if v_idx >= 0:
+            self.root_version_combo.setCurrentIndex(v_idx)
+
+    def _populate_shader_params_table(
+        self,
+        table: QtWidgets.QTableWidget,
+        params: list[metadata.ShaderParam],
+    ) -> None:
+        table.setRowCount(0)
+        for row, p in enumerate(params):
+            table.insertRow(row)
+            name_it = QtWidgets.QTableWidgetItem(p.name)
+            kind_it = QtWidgets.QTableWidgetItem(p.kind.upper())
+            kind_it.setFlags(kind_it.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            val_text = (
+                _format_vec4(p.vec4_value)
+                if p.kind.upper() == "VEC4"
+                else f"{float(p.float_value):g}"
+            )
+            val_it = QtWidgets.QTableWidgetItem(val_text)
+            table.setItem(row, 0, name_it)
+            table.setItem(row, 1, kind_it)
+            table.setItem(row, 2, val_it)
+
     def _populate_root_widgets(self) -> None:
         backend = self.backend
         root = self._current_root
         enabled = root is not None
+        self.root_container_combo.setEnabled(enabled)
         self.root_version_combo.setEnabled(enabled)
         self.root_skel_edit.setEnabled(enabled)
+        self.root_has_attach_check.setEnabled(enabled)
         self.btn_new_lod.setEnabled(enabled)
         self.lod_table.setEnabled(enabled)
         self.lod_table.setRowCount(0)
+        self.root_params_table.setRowCount(0)
         self._lod_nodes = []
 
         if root is None:
             self.root_name_label.setText("(none)")
             self.root_skel_edit.setText("")
             self.root_ap_count_label.setText("0")
+            self.root_mat_names_group.setVisible(False)
+            self.root_params_group.setVisible(False)
+            self._set_row_visible(self._root_form_rows, "has_attachment", False)
             return
 
         self.root_name_label.setText(backend.get_node_name(root))
         rs = metadata.read_root_settings(backend, root) or metadata.RootSettings()
-        v_idx = self.root_version_combo.findData(
-            rs.version, QtCore.Qt.ItemDataRole.UserRole
+        container = str(rs.container or "RMV2").upper()
+        version = metadata.active_version(rs)
+        caps = capabilities.collection_caps(container, version)
+
+        c_idx = self.root_container_combo.findData(
+            container, QtCore.Qt.ItemDataRole.UserRole
         )
-        if v_idx >= 0:
-            self.root_version_combo.setCurrentIndex(v_idx)
+        if c_idx >= 0:
+            self.root_container_combo.setCurrentIndex(c_idx)
+        self._sync_root_version_combo(container, version)
+
+        self._set_row_visible(self._root_form_rows, "skeleton_name", "skeleton_name" in caps)
+        self._set_row_visible(self._root_form_rows, "attach_points", "attach_points" in caps)
+        self._set_row_visible(self._root_form_rows, "has_attachment", "has_attachment" in caps)
+        self.root_mat_names_group.setVisible("material_names" in caps)
+        self.root_params_group.setVisible("shader_params" in caps)
+        self.lod_section_group.setVisible(True)
+
         self.root_skel_edit.setText(rs.skeleton_name)
         self.root_ap_count_label.setText(str(len(rs.attach_points)))
+        self.root_has_attach_check.setChecked(bool(rs.has_attachment))
+
+        for i, ed in enumerate(self.root_mat_name_edits):
+            ed.setText(rs.material_names[i] if i < len(rs.material_names) else "")
+
+        if "shader_params" in caps:
+            self._populate_shader_params_table(self.root_params_table, rs.shader_params)
 
         children = scene_layout.lod_children(backend, root, include_empty=True)
         for row, (lvl, lod_node) in enumerate(children):
@@ -476,18 +1056,65 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.lod_table.setItem(row, 2, dist_item)
             self.lod_table.setItem(row, 3, qual_item)
 
+    def _active_container_version(self) -> tuple[str, int]:
+        if self._current_root is not None:
+            rs = metadata.read_root_settings(self.backend, self._current_root)
+            if rs is not None:
+                return str(rs.container or "RMV2").upper(), metadata.active_version(rs)
+        return "RMV2", 8
+
     def _populate_mesh_widgets(self) -> None:
         backend = self.backend
         node = self._current_mesh
         enabled = node is not None
+        container, version = self._active_container_version()
+
+        is_attachment = False
+        if node is not None and container == "VWM":
+            pending = False
+            try:
+                from .. import mesh_build
+
+                pending = mesh_build.load_pending_weights(backend, node) is not None
+            except ImportError:
+                pending = False
+            is_attachment = (backend.read_skin_weights(node) is None) and not pending
+
+        caps = capabilities.object_caps(container, version, is_attachment=is_attachment)
+        allowed_fmts = capabilities.vertex_format_items(container, version)
+        if allowed_fmts:
+            _populate_combo(self.mesh_vfmt_combo, allowed_fmts)
+        else:
+            _populate_combo(self.mesh_vfmt_combo, metadata.VERTEX_FORMAT_ITEMS)
+
+        for key in (
+            "model_name",
+            "vertex_format",
+            "material_id",
+            "alpha_mode",
+            "render_flag",
+            "shader_name",
+            "texture_directory",
+            "filters",
+            "matrix_index",
+            "parent_matrix_index",
+        ):
+            self._set_row_visible(self._mesh_form_rows, key, key in caps)
+        self._set_row_visible(self._mesh_form_rows, "material_id_raw", "material_id" in caps)
+        self.mesh_mat_names_group.setVisible("material_names" in caps)
+        self.mesh_tex_group.setVisible("textures" in caps)
+        self.mesh_params_group.setVisible("shader_params" in caps)
+
         for w in (
             self.mesh_model_name_edit,
             self.mesh_vfmt_combo,
             self.mesh_mat_id_combo,
             self.mesh_mat_raw_spin,
             self.mesh_alpha_combo,
+            self.mesh_render_flag_spin,
             self.mesh_shader_edit,
             self.mesh_tex_dir_edit,
+            self.mesh_filters_edit,
             self.mesh_matrix_idx_spin,
             self.mesh_parent_matrix_idx_spin,
             self.tex_table,
@@ -495,13 +1122,18 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.btn_tex_remove,
             self.btn_tex_defaults,
             self.btn_tex_preview,
+            self.btn_copy_settings,
+            self.mesh_params_table,
         ):
             w.setEnabled(enabled)
 
         self.tex_table.setRowCount(0)
+        self.mesh_params_table.setRowCount(0)
         if node is None:
             self.mesh_node_label.setText("(no mesh selected)")
             self.mesh_model_name_edit.setText("")
+            for ed in self.mesh_mat_name_edits:
+                ed.setText("")
             return
 
         self.mesh_node_label.setText(backend.get_node_name(node))
@@ -521,7 +1153,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.mesh_mat_id_combo.setCurrentIndex(m_idx)
 
         self.mesh_mat_raw_spin.setValue(int(ms.material_id_raw))
-        self.mesh_mat_raw_spin.setEnabled(ms.material_id == "OTHER")
+        self.mesh_mat_raw_spin.setEnabled(
+            enabled and ("material_id" in caps) and (ms.material_id == "OTHER")
+        )
 
         a_idx = self.mesh_alpha_combo.findData(
             ms.alpha_mode, QtCore.Qt.ItemDataRole.UserRole
@@ -529,25 +1163,33 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if a_idx >= 0:
             self.mesh_alpha_combo.setCurrentIndex(a_idx)
 
+        self.mesh_render_flag_spin.setValue(int(ms.render_flag))
         self.mesh_shader_edit.setText(ms.shader_name)
         self.mesh_tex_dir_edit.setText(ms.texture_directory)
+        self.mesh_filters_edit.setText(ms.filters)
         self.mesh_matrix_idx_spin.setValue(int(ms.matrix_index))
         self.mesh_parent_matrix_idx_spin.setValue(int(ms.parent_matrix_index))
 
-        for row, slot in enumerate(ms.textures):
-            self.tex_table.insertRow(row)
-            combo = QtWidgets.QComboBox(self.tex_table)
-            for key, label, _ in metadata.TEXTURE_TYPE_ITEMS:
-                combo.addItem(label, key)
-            c_idx = combo.findData(slot.texture_type, QtCore.Qt.ItemDataRole.UserRole)
-            if c_idx >= 0:
-                combo.setCurrentIndex(c_idx)
-            combo.currentIndexChanged.connect(self._on_texture_combo_changed)
-            self.tex_table.setCellWidget(row, 0, combo)
-            raw_item = QtWidgets.QTableWidgetItem(str(slot.type_as_int()))
-            path_item = QtWidgets.QTableWidgetItem(slot.path)
-            self.tex_table.setItem(row, 1, raw_item)
-            self.tex_table.setItem(row, 2, path_item)
+        for i, ed in enumerate(self.mesh_mat_name_edits):
+            ed.setText(ms.material_names[i] if i < len(ms.material_names) else "")
+
+        if "textures" in caps:
+            for row, slot in enumerate(ms.textures):
+                self.tex_table.insertRow(row)
+                combo = QtWidgets.QComboBox(self.tex_table)
+                _populate_combo(combo, metadata.TEXTURE_TYPE_ITEMS)
+                c_idx = combo.findData(slot.texture_type, QtCore.Qt.ItemDataRole.UserRole)
+                if c_idx >= 0:
+                    combo.setCurrentIndex(c_idx)
+                combo.currentIndexChanged.connect(self._on_texture_combo_changed)
+                self.tex_table.setCellWidget(row, 0, combo)
+                raw_item = QtWidgets.QTableWidgetItem(str(slot.type_as_int()))
+                path_item = QtWidgets.QTableWidgetItem(slot.path)
+                self.tex_table.setItem(row, 1, raw_item)
+                self.tex_table.setItem(row, 2, path_item)
+
+        if "shader_params" in caps:
+            self._populate_shader_params_table(self.mesh_params_table, ms.shader_params)
 
     def _populate_skeleton_widgets(self) -> None:
         backend = self.backend
@@ -556,6 +1198,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         for w in (
             self.skel_name_edit,
             self.skel_anim_ver_combo,
+            self.skel_header_type_combo,
             self.skel_fps_spin,
             self.skel_flags_edit,
         ):
@@ -566,25 +1209,70 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.skel_name_edit.setText("")
             self.skel_flags_edit.setText("")
             self.skel_bone_count_label.setText("0")
+            self.skel_events_label.setText("(none)")
             return
 
         self.skel_node_label.setText(backend.get_node_name(skel))
         ss = metadata.read_skeleton_settings(backend, skel) or metadata.SkeletonSettings()
         self.skel_name_edit.setText(ss.skeleton_name)
         v_idx = self.skel_anim_ver_combo.findData(
-            ss.anim_version, QtCore.Qt.ItemDataRole.UserRole
+            int(ss.anim_version), QtCore.Qt.ItemDataRole.UserRole
         )
         if v_idx >= 0:
             self.skel_anim_ver_combo.setCurrentIndex(v_idx)
+
+        h_idx = self.skel_header_type_combo.findData(
+            int(ss.anim_header_type), QtCore.Qt.ItemDataRole.UserRole
+        )
+        if h_idx >= 0:
+            self.skel_header_type_combo.setCurrentIndex(h_idx)
+
         self.skel_fps_spin.setValue(float(ss.anim_fps or 20.0))
         self.skel_flags_edit.setText(ss.flags)
         self.skel_bone_count_label.setText(
             str(len(skeleton.collect_skeleton_bones(backend, skel)))
         )
 
+        event_text = "(none)"
+        raw_events = (ss.events_json or "").strip()
+        if raw_events:
+            try:
+                parsed = json.loads(raw_events)
+                if isinstance(parsed, list) and parsed:
+                    preview = [":".join(str(x) for x in ev[:2]) for ev in parsed[:3]]
+                    more = f" (+{len(parsed) - 3})" if len(parsed) > 3 else ""
+                    event_text = f"{len(parsed)} event(s): " + ", ".join(preview) + more
+            except ValueError:
+                event_text = "(unreadable events metadata)"
+        self.skel_events_label.setText(event_text)
+
     # ------------------------------------------------------------------
     # Property writers
     # ------------------------------------------------------------------
+
+    def _on_container_changed(self) -> None:
+        if self._syncing or self._current_root is None:
+            return
+        rs = (
+            metadata.read_root_settings(self.backend, self._current_root)
+            or metadata.RootSettings()
+        )
+        new_container = str(
+            self.root_container_combo.currentData(QtCore.Qt.ItemDataRole.UserRole) or "RMV2"
+        )
+        rs.container = new_container
+        new_version = metadata.active_version(rs)
+        metadata.write_root_settings(self.backend, self._current_root, rs)
+
+        meshes = scene_layout.mesh_nodes_under_root(self.backend, self._current_root)
+        converted = capabilities.convert_invalid_vertex_formats(
+            self.backend, meshes, new_container, new_version
+        )
+        if converted:
+            self._append_log(
+                f"Converted incompatible vertex formats on {len(converted)} mesh(es) for {new_container}."
+            )
+        self.refresh_from_selection()
 
     def _on_root_edited(self) -> None:
         if self._syncing or self._current_root is None:
@@ -593,11 +1281,148 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             metadata.read_root_settings(self.backend, self._current_root)
             or metadata.RootSettings()
         )
+        container = str(
+            self.root_container_combo.currentData(QtCore.Qt.ItemDataRole.UserRole) or rs.container
+        )
+        rs.container = container
         ver = self.root_version_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
         if ver is not None:
-            rs.version = int(ver)
-        rs.skeleton_name = self.root_skel_edit.text().strip()
+            metadata.set_active_version(rs, int(ver))
+        else:
+            ver = metadata.active_version(rs)
+
+        caps = capabilities.collection_caps(container, int(ver))
+        if "skeleton_name" in caps:
+            rs.skeleton_name = self.root_skel_edit.text().strip()
+        if "has_attachment" in caps:
+            rs.has_attachment = bool(self.root_has_attach_check.isChecked())
+        if "material_names" in caps:
+            rs.material_names = [ed.text().strip() for ed in self.root_mat_name_edits]
         metadata.write_root_settings(self.backend, self._current_root, rs)
+        self.refresh_from_selection()
+
+    def _save_shader_params(self, *, is_root: bool) -> None:
+        if self._syncing:
+            return
+        if is_root:
+            if self._current_root is None:
+                return
+            table = self.root_params_table
+        else:
+            if self._current_mesh is None:
+                return
+            table = self.mesh_params_table
+
+        params: list[metadata.ShaderParam] = []
+        for row in range(table.rowCount()):
+            name_it = table.item(row, 0)
+            kind_it = table.item(row, 1)
+            val_it = table.item(row, 2)
+            name = name_it.text().strip() if name_it is not None else ""
+            kind = (kind_it.text().strip().upper() if kind_it is not None else "FLOAT")
+            val_str = val_it.text().strip() if val_it is not None else "0"
+            if kind == "VEC4":
+                parsed = _parse_vec4(val_str) or [1.0, 1.0, 1.0, 1.0]
+                params.append(metadata.ShaderParam(name=name, kind="VEC4", vec4_value=parsed))
+            else:
+                try:
+                    fval = float(val_str)
+                except ValueError:
+                    fval = 0.0
+                params.append(metadata.ShaderParam(name=name, kind="FLOAT", float_value=fval))
+
+        if is_root:
+            assert self._current_root is not None
+            rs = (
+                metadata.read_root_settings(self.backend, self._current_root)
+                or metadata.RootSettings()
+            )
+            rs.shader_params = params
+            rs.shader_params_initialized = True
+            metadata.write_root_settings(self.backend, self._current_root, rs)
+        else:
+            assert self._current_mesh is not None
+            ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+            ms.shader_params = params
+            ms.shader_params_initialized = True
+            metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+
+    def _on_add_shader_param(self, *, is_root: bool, kind: str) -> None:
+        if is_root:
+            if self._current_root is None:
+                return
+            rs = (
+                metadata.read_root_settings(self.backend, self._current_root)
+                or metadata.RootSettings()
+            )
+            rs.shader_params.append(
+                metadata.ShaderParam(
+                    name=f"param_{len(rs.shader_params)}",
+                    kind=kind,
+                    float_value=1.0,
+                    vec4_value=[1.0, 1.0, 1.0, 1.0],
+                )
+            )
+            rs.shader_params_initialized = True
+            metadata.write_root_settings(self.backend, self._current_root, rs)
+        else:
+            if self._current_mesh is None:
+                return
+            ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+            ms.shader_params.append(
+                metadata.ShaderParam(
+                    name=f"param_{len(ms.shader_params)}",
+                    kind=kind,
+                    float_value=1.0,
+                    vec4_value=[1.0, 1.0, 1.0, 1.0],
+                )
+            )
+            ms.shader_params_initialized = True
+            metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+        self.refresh_from_selection()
+
+    def _on_remove_shader_param(self, *, is_root: bool) -> None:
+        if is_root:
+            if self._current_root is None:
+                return
+            row = self.root_params_table.currentRow()
+            rs = (
+                metadata.read_root_settings(self.backend, self._current_root)
+                or metadata.RootSettings()
+            )
+            if 0 <= row < len(rs.shader_params):
+                rs.shader_params.pop(row)
+                metadata.write_root_settings(self.backend, self._current_root, rs)
+                self.refresh_from_selection()
+        else:
+            if self._current_mesh is None:
+                return
+            row = self.mesh_params_table.currentRow()
+            ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+            if 0 <= row < len(ms.shader_params):
+                ms.shader_params.pop(row)
+                metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+                self.refresh_from_selection()
+
+    def _on_default_shader_params(self, *, is_root: bool) -> None:
+        if is_root:
+            if self._current_root is None:
+                return
+            rs = (
+                metadata.read_root_settings(self.backend, self._current_root)
+                or metadata.RootSettings()
+            )
+            rs.shader_params_initialized = False
+            metadata.ensure_default_params(rs)
+            metadata.write_root_settings(self.backend, self._current_root, rs)
+        else:
+            if self._current_mesh is None:
+                return
+            ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+            ms.shader_params_initialized = False
+            metadata.ensure_default_params(ms)
+            metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+        self.refresh_from_selection()
 
     def _on_lod_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
         if self._syncing:
@@ -625,26 +1450,74 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
     def _on_mesh_edited(self) -> None:
         if self._syncing or self._current_mesh is None:
             return
+        container, version = self._active_container_version()
+        is_att = (
+            container == "VWM"
+            and self.backend.read_skin_weights(self._current_mesh) is None
+        )
+        caps = capabilities.object_caps(container, version, is_attachment=is_att)
+
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
-        ms.model_name = self.mesh_model_name_edit.text().strip()
-        ms.vertex_format = str(
-            self.mesh_vfmt_combo.currentData(QtCore.Qt.ItemDataRole.UserRole) or "AUTO"
-        )
-        ms.material_id = str(
-            self.mesh_mat_id_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
-            or "AUTO"
-        )
-        ms.material_id_raw = int(self.mesh_mat_raw_spin.value())
-        self.mesh_mat_raw_spin.setEnabled(ms.material_id == "OTHER")
-        ms.alpha_mode = str(
-            self.mesh_alpha_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
-            or "OPAQUE"
-        )
-        ms.shader_name = self.mesh_shader_edit.text().strip()
-        ms.texture_directory = self.mesh_tex_dir_edit.text().strip()
-        ms.matrix_index = int(self.mesh_matrix_idx_spin.value())
-        ms.parent_matrix_index = int(self.mesh_parent_matrix_idx_spin.value())
+        if "model_name" in caps:
+            ms.model_name = self.mesh_model_name_edit.text().strip()
+        if "vertex_format" in caps:
+            ms.vertex_format = str(
+                self.mesh_vfmt_combo.currentData(QtCore.Qt.ItemDataRole.UserRole) or "AUTO"
+            )
+        if "material_id" in caps:
+            ms.material_id = str(
+                self.mesh_mat_id_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
+                or "AUTO"
+            )
+            ms.material_id_raw = int(self.mesh_mat_raw_spin.value())
+            self.mesh_mat_raw_spin.setEnabled(ms.material_id == "OTHER")
+        if "alpha_mode" in caps:
+            ms.alpha_mode = str(
+                self.mesh_alpha_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
+                or "OPAQUE"
+            )
+        if "render_flag" in caps:
+            ms.render_flag = int(self.mesh_render_flag_spin.value())
+        if "shader_name" in caps:
+            ms.shader_name = self.mesh_shader_edit.text().strip()
+        if "texture_directory" in caps:
+            ms.texture_directory = self.mesh_tex_dir_edit.text().strip()
+        if "filters" in caps:
+            ms.filters = self.mesh_filters_edit.text().strip()
+        if "matrix_index" in caps:
+            ms.matrix_index = int(self.mesh_matrix_idx_spin.value())
+        if "parent_matrix_index" in caps:
+            ms.parent_matrix_index = int(self.mesh_parent_matrix_idx_spin.value())
+        if "material_names" in caps:
+            ms.material_names = [ed.text().strip() for ed in self.mesh_mat_name_edits]
         metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+
+    def action_copy_mesh_settings(self) -> None:
+        """Copy MeshSettings from the primary selected mesh to all other selected meshes."""
+        if self._current_mesh is None:
+            return
+        src = metadata.read_mesh_settings(self.backend, self._current_mesh)
+        src_h = self.backend.get_node_handle(self._current_mesh)
+        targets = [
+            n
+            for n in self.backend.get_selection()
+            if self.backend.is_mesh_node(n) and self.backend.get_node_handle(n) != src_h
+        ]
+        if not targets:
+            self._append_log("Select at least two meshes to copy mesh settings.")
+            return
+        src_dict = src.to_dict()
+        for target in targets:
+            existing = metadata.read_mesh_settings(self.backend, target)
+            cloned = metadata.MeshSettings.from_dict(src_dict)
+            cloned.assigned_lod_name = existing.assigned_lod_name
+            cloned.rigid_bone_attached = existing.rigid_bone_attached
+            cloned.extra_json = existing.extra_json
+            metadata.write_mesh_settings(self.backend, target, cloned)
+        self._append_log(
+            f"Copied settings from '{self.backend.get_node_name(self._current_mesh)}' "
+            f"to {len(targets)} mesh(es)."
+        )
 
     def _save_texture_table(self) -> None:
         if self._syncing or self._current_mesh is None:
@@ -680,7 +1553,6 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if self._syncing or self._current_mesh is None:
             return
         self._save_texture_table()
-        # Keep Raw ID column synchronized when standard enum selected
         self._syncing = True
         try:
             ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
@@ -718,9 +1590,10 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
     def _on_populate_default_textures(self) -> None:
         if self._current_mesh is None:
             return
+        container, _ = self._active_container_version()
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
         ms.textures_initialized = False
-        metadata.ensure_default_textures(ms)
+        metadata.ensure_default_textures(ms, container=container)
         metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
         self.refresh_from_selection()
 
@@ -751,6 +1624,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         ver = self.skel_anim_ver_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
         if ver is not None:
             ss.anim_version = int(ver)
+        ht = self.skel_header_type_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
+        if ht is not None:
+            ss.anim_header_type = int(ht)
         ss.anim_fps = float(self.skel_fps_spin.value())
         ss.flags = self.skel_flags_edit.text().strip()
         metadata.write_skeleton_settings(self.backend, self._current_skel, ss)
@@ -768,12 +1644,24 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if self._interactive:
             QtWidgets.QMessageBox.critical(self, title, str(exc))
 
+    def _dialog_defaults(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "default_scale": self.get_default_scale(),
+            "default_auto_unit_scale": self.get_auto_unit_scale(),
+        }
+
     def action_new_root(self) -> None:
         existing = scene_layout.find_all_roots(self.backend)
         name = f"rmv2_model_{len(existing)}"
-        root = scene_layout.new_root(self.backend, name)
+        scale = math3d.resolve_import_scale(
+            self.backend,
+            self.get_default_scale(),
+            self.get_auto_unit_scale(),
+        )
+        root = scene_layout.new_root(self.backend, name, scale=scale)
         lod0 = scene_layout.new_lod(
-            self.backend, root, f"{name}_lod0", level=0, camera_distance=100.0
+            self.backend, root, f"{name}_lod0", level=0, camera_distance=100.0, scale=scale
         )
         self.backend.set_selection([root])
         self.refresh_from_selection()
@@ -789,12 +1677,18 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.backend, self._current_root, include_empty=True
         )
         next_level = (max(lvl for lvl, _ in children) + 1) if children else 0
+        scale = math3d.resolve_import_scale(
+            self.backend,
+            self.get_default_scale(),
+            self.get_auto_unit_scale(),
+        )
         lod_node = scene_layout.new_lod(
             self.backend,
             self._current_root,
             f"{root_name}_lod{next_level}",
             level=next_level,
             camera_distance=metadata.default_camera_distance(next_level),
+            scale=scale,
         )
         self.backend.set_selection([lod_node])
         self.refresh_from_selection()
@@ -808,8 +1702,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
     def action_import_rmv2(self) -> None:
         dlg = ImportRmv2Dialog(
             self,
-            default_scale=self.get_default_scale(),
             default_texture_root=self.get_texture_root(),
+            **self._dialog_defaults(),
         )
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
@@ -829,7 +1723,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self._report_error("Import RMV2 Failed", exc)
 
     def action_export_rmv2(self) -> None:
-        dlg = ExportRmv2Dialog(self, default_scale=self.get_default_scale())
+        dlg = ExportRmv2Dialog(self, **self._dialog_defaults())
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
         try:
@@ -853,7 +1747,12 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             return
         try:
             results, warnings = export_rmv2.export_batch(
-                self.backend, directory, {"global_scale": self.get_default_scale()}
+                self.backend,
+                directory,
+                {
+                    "global_scale": self.get_default_scale(),
+                    "auto_unit_scale": self.get_auto_unit_scale(),
+                },
             )
             ok_count = sum(1 for _, stats, _ in results if stats is not None)
             self._append_log(
@@ -865,7 +1764,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self._report_error("Batch Export Failed", exc)
 
     def action_import_anim(self) -> None:
-        dlg = ImportAnimDialog(self, default_scale=self.get_default_scale())
+        dlg = ImportAnimDialog(self, **self._dialog_defaults())
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
         try:
@@ -884,9 +1783,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self._report_error("Import Anim Failed", exc)
 
     def action_export_anim(self) -> None:
-        dlg = ExportAnimDialog(
-            self, backend=self.backend, default_scale=self.get_default_scale()
-        )
+        dlg = ExportAnimDialog(self, **self._dialog_defaults())
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
         try:
@@ -901,3 +1798,159 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                 self._append_log(f"  [warn] {w}")
         except (export_anim.AnimExportError, OSError, ValueError, RuntimeError) as exc:
             self._report_error("Export Anim Failed", exc)
+
+    def action_import_arm(self) -> None:
+        dlg = ImportArmDialog(
+            self,
+            default_texture_root=self.get_texture_root(),
+            **self._dialog_defaults(),
+        )
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            root, stats, warnings = import_arm.import_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self.backend.set_selection([root])
+            self.refresh_from_selection()
+            self._append_log(
+                f"Imported {stats['container']} '{os.path.basename(dlg.filepath())}': "
+                f"{stats['meshes']} meshes, {stats['triangles']} tris."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (import_arm.ArmImportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Import ARM / Rigid Failed", exc)
+
+    def action_export_arm(self) -> None:
+        dlg = ExportArmDialog(self, **self._dialog_defaults())
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            stats, warnings = export_arm.export_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self._append_log(
+                f"Exported ARM/Rigid '{os.path.basename(dlg.filepath())}': "
+                f"{stats['meshes']} meshes, {stats['bytes']} bytes."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (export_arm.ArmExportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Export ARM / Rigid Failed", exc)
+
+    def action_import_vmpf(self) -> None:
+        dlg = ImportVmpfDialog(self, **self._dialog_defaults())
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            root, stats, warnings = import_vmpf.import_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self.backend.set_selection([root])
+            self.refresh_from_selection()
+            self._append_log(
+                f"Imported VMPF '{os.path.basename(dlg.filepath())}': "
+                f"{stats['meshes']} parts, {stats['triangles']} tris."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (import_vmpf.VmpfImportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Import VMPF Failed", exc)
+
+    def action_export_vmpf(self) -> None:
+        dlg = ExportVmpfDialog(self, **self._dialog_defaults())
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            stats, warnings = export_vmpf.export_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self._append_log(
+                f"Exported VMPF '{os.path.basename(dlg.filepath())}': "
+                f"{stats['parts']} parts, {stats['bytes']} bytes."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (export_vmpf.VmpfExportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Export VMPF Failed", exc)
+
+    def action_import_vwm(self) -> None:
+        dlg = ImportVwmDialog(
+            self,
+            default_texture_root=self.get_texture_root(),
+            **self._dialog_defaults(),
+        )
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            root, stats, warnings = import_vwm.import_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self.backend.set_selection([root])
+            self.refresh_from_selection()
+            self._append_log(
+                f"Imported VWM '{os.path.basename(dlg.filepath())}': "
+                f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (import_vwm.VwmImportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Import VWM Failed", exc)
+
+    def action_export_vwm(self) -> None:
+        dlg = ExportVwmDialog(self, **self._dialog_defaults())
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            stats, warnings = export_vwm.export_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self._append_log(
+                f"Exported VWM '{os.path.basename(dlg.filepath())}': "
+                f"{stats['parts']} parts, {stats['attachments']} attachments, {stats['bytes']} bytes."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (export_vwm.VwmExportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Export VWM Failed", exc)
+
+    def action_import_rma(self) -> None:
+        dlg = ImportRmaDialog(
+            self,
+            default_texture_root=self.get_texture_root(),
+            **self._dialog_defaults(),
+        )
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            root, stats, warnings = import_rma.import_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self.backend.set_selection([root])
+            self.refresh_from_selection()
+            self._append_log(
+                f"Imported RMA '{os.path.basename(dlg.filepath())}': "
+                f"{stats['meshes']} meshes, {stats['bones']} bones, {stats['frames']} frames."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (import_rma.RmaImportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Import RMA Failed", exc)
+
+    def action_export_rma(self) -> None:
+        dlg = ExportRmaDialog(self, **self._dialog_defaults())
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            stats, warnings = export_rma.export_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self._append_log(
+                f"Exported RMA '{os.path.basename(dlg.filepath())}': "
+                f"{stats['meshes']} meshes, {stats['frames']} frames, {stats['bytes']} bytes."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (export_rma.RmaExportError, OSError, ValueError, RuntimeError) as exc:
+            self._report_error("Export RMA Failed", exc)

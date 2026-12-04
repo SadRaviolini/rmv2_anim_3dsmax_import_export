@@ -57,14 +57,31 @@ def test_build_bundle_structure_and_manifest(tmp_path: Path) -> None:
     mcr_text = (
         bundle_dir / "Contents" / "MacroScripts" / "TotalWarRMV2.mcr"
     ).read_text(encoding="utf-8")
-    for macro in (
+    expected_macros = (
         "TW_OpenPanel",
         "TW_ImportRMV2",
         "TW_ExportRMV2",
+        "TW_BatchExportRMV2",
         "TW_ImportAnim",
         "TW_ExportAnim",
-    ):
+        "TW_ImportARM",
+        "TW_ExportARM",
+        "TW_ImportVMPF",
+        "TW_ExportVMPF",
+        "TW_ImportVWM",
+        "TW_ExportVWM",
+        "TW_ImportRMA",
+        "TW_ExportRMA",
+    )
+    assert len(expected_macros) == 14
+    for macro in expected_macros:
         assert f"macroScript {macro}" in mcr_text
+    macro_blocks = re.split(r"(?=macroScript\s+)", mcr_text)
+    found_blocks = [b for b in macro_blocks if b.strip().startswith("macroScript ")]
+    assert len(found_blocks) == 14
+    for block in found_blocks:
+        m_tip = re.search(r'toolTip:"([^"]+)"', block)
+        assert m_tip is not None and m_tip.group(1).strip(), f"Missing toolTip in:\n{block}"
 
     startup_ms = (
         bundle_dir / "Contents" / "Post-Start-Up_Scripts" / "TotalWarRMV2_Startup.ms"
@@ -72,6 +89,9 @@ def test_build_bundle_structure_and_manifest(tmp_path: Path) -> None:
     assert "#cuiRegisterMenus" in startup_ms
     assert "global TotalWarRMV2_RegisterMenus" in startup_ms
     assert "global TotalWarRMV2_EnsurePythonPath" in startup_ms
+    assert "Pre-Rome 2" in startup_ms
+    assert "TW_ImportARM" in startup_ms
+    assert "TW_ExportRMA" in startup_ms
     assert "global fn " not in startup_ms
     assert "return()" not in startup_ms
 
@@ -95,6 +115,8 @@ def test_bundle_python_importable_isolated(tmp_path: Path) -> None:
                 "import sys; "
                 f"sys.path.insert(0, {str(py_dir)!r}); "
                 "import tw_formats, max_rmv2, max_rmv2.startup; "
+                "from max_rmv2 import capabilities, import_arm, export_arm, "
+                "import_vmpf, export_vmpf, import_vwm, export_vwm, import_rma, export_rma; "
                 "ok, _ = max_rmv2.startup.check_runtime_dependencies(); "
                 "assert ok"
             ),
@@ -116,4 +138,5 @@ def test_bundle_python_importable_isolated(tmp_path: Path) -> None:
     )
     assert f"{BUNDLE_NAME}/Contents/docs/MAX_2026_GUIDE.md" in names
     assert f"{BUNDLE_NAME}/Contents/Python/max_rmv2/startup.py" in names
+    assert f"{BUNDLE_NAME}/Contents/Python/max_rmv2/capabilities.py" in names
     assert f"{BUNDLE_NAME}/Contents/Python/tw_formats/rmv2_format.py" in names

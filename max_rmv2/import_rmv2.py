@@ -1,4 +1,4 @@
-"""Importer: .rigid_model_v2 (v5-v8) -> 3ds Max scene hierarchy, meshes, and materials."""
+"""Importer: .rigid_model_v2 (v1-v3, v5-v8) -> 3ds Max scene hierarchy, meshes, and materials."""
 
 from __future__ import annotations
 
@@ -67,6 +67,11 @@ def _build_extra_json(material: Any, model: rf.RmvModel) -> str:
             extra["alpha_raw"] = int(alpha)
         if material.vec4_params:
             extra["vec4_params"] = [[i, list(v)] for i, v in material.vec4_params]
+    elif isinstance(material, rf.Shogun2Material):
+        extra["material_kind"] = "shogun2"
+        extra["s2_raw"] = _bytes_to_hex(material.raw)
+        extra["s2_bone_index_present"] = material.bone_index is not None
+        extra["s2_texture_slots"] = len(material.texture_paths)
     elif isinstance(material, rf.DecalMaterial):
         extra["material_kind"] = "decal"
         extra["decal_values"] = [float(v) for v in material.values]
@@ -126,6 +131,9 @@ def _build_mesh_settings(model: rf.RmvModel, material: Any) -> metadata.MeshSett
         metadata.TextureSlot.from_int(ttype, path)
         for ttype, path in getattr(material, "textures", [])
     ]
+    shader_name = (
+        str(getattr(material, "shader_name", "") or model.shader_name).rstrip("\0")
+    )
     return metadata.MeshSettings(
         model_name=str(material.model_name)[:31],
         vertex_format=metadata.VERTEX_FORMAT_FROM_INT.get(material.vertex_format, "AUTO"),
@@ -133,7 +141,7 @@ def _build_mesh_settings(model: rf.RmvModel, material: Any) -> metadata.MeshSett
         material_id_raw=int(material.material_id),
         alpha_mode=alpha_mode,
         render_flag=int(model.render_flag),
-        shader_name=str(model.shader_name).rstrip("\0"),
+        shader_name=shader_name,
         texture_directory=str(getattr(material, "texture_directory", "")),
         filters=str(getattr(material, "filters", "")),
         matrix_index=int(getattr(material, "matrix_index", -1)),
@@ -187,10 +195,12 @@ def _build_cloth_skeleton(
         gaps = np.linalg.norm(heads[:, None] - heads[None], axis=2)
         np.fill_diagonal(gaps, np.inf)
         nearest = float(np.median(gaps.min(axis=1)))
-        if np.isfinite(nearest) and nearest > 1e-4:
+        if np.isfinite(nearest) and nearest > 1e-4 * float(scale):
             length = nearest * 0.5
 
-    skel_root = backend.create_dummy(name=name, parent=parent_lod, size=0.05)
+    skel_root = backend.create_dummy(
+        name=name, parent=parent_lod, size=0.05 * float(scale)
+    )
     backend.add_node_to_layer(layer_name, skel_root)
     metadata.write_skeleton_settings(
         backend,
@@ -310,12 +320,16 @@ def import_file(
 
     if rmv.version not in metadata.RMV2_VERSIONS:
         raise Rmv2ImportError(
-            f"Unsupported .rigid_model_v2 version {rmv.version}; "
-            "Phase 1 supports versions 5-8 (legacy Shogun 2 v1-3 will be added in Phase 2)."
+            f"Unsupported .rigid_model_v2 version {rmv.version} "
+            f"(supported: {metadata.RMV2_VERSIONS})."
         )
 
     stem = os.path.splitext(os.path.basename(filepath))[0]
-    scale = float(opts.get("global_scale", 1.0))
+    scale = math3d.resolve_import_scale(
+        backend,
+        float(opts.get("global_scale", 1.0)),
+        bool(opts.get("auto_unit_scale", True)),
+    )
 
     with backend.undo_block(f"Import Total War RMV2 ({stem})"):
         skel_root = None
@@ -323,7 +337,11 @@ def import_file(
             skel_root = skeleton.find_context_skeleton(backend)
 
         root = scene_layout.new_root(
-            backend, stem, skeleton_name=rmv.skeleton_name, version=rmv.version
+            backend,
+            stem,
+            skeleton_name=rmv.skeleton_name,
+            version=rmv.version,
+            scale=scale,
         )
         if skel_root is not None:
             scene_layout.adopt_skeleton(backend, root, skel_root)
@@ -337,14 +355,22 @@ def import_file(
             skel_settings is not None
             and skel_settings.skeleton_name.strip().lower() == "building"
         )
+        is_shogun2 = rmv.version in rf.SHOGUN2_VERSIONS
         attach_by_matrix_index = (
-            skel_is_building
-            and rmv.skeleton_name.strip().lower() in ("", "building")
+            skel_root is not None
+            and (
+                is_shogun2
+                or (
+                    skel_is_building
+                    and rmv.skeleton_name.strip().lower() in ("", "building")
+                )
+            )
         )
 
         attach_points = _collect_attach_points(rmv)
         root_settings = metadata.RootSettings(
             is_rmv2_root=True,
+            container="RMV2",
             version=int(rmv.version),
             skeleton_name=rmv.skeleton_name,
             attach_points=[
@@ -356,7 +382,12 @@ def import_file(
                 for ap in attach_points
             ],
             lod_overrides=metadata.default_lod_overrides(
-                rmv.version, rigged=(skel_root is not None and not skel_is_building)
+                rmv.version,
+                rigged=(
+                    skel_root is not None
+                    and not skel_is_building
+                    and not is_shogun2
+                ),
             ),
         )
         metadata.write_root_settings(backend, root, root_settings)
@@ -385,6 +416,7 @@ def import_file(
                 camera_distance=float(lod.camera_distance),
                 quality_level=int(lod.quality_level),
                 lod_values_set=True,
+                scale=scale,
             )
             lod_pairs.append((lod_level, lod_node))
             stats["lods"] += 1
@@ -477,6 +509,7 @@ def import_file(
                         cloths.append((model, node))
                     if (
                         attach_by_matrix_index
+                        and int(getattr(material, "matrix_index", -1)) >= 0
                         and not (
                             mesh_data.bone_indices.size
                             and np.any(mesh_data.bone_weights > 0.0)
@@ -513,13 +546,15 @@ def import_file(
 
         if opts.get("create_attach_empties", False) and attach_points:
             ap_group_name = f"{stem}_attach"
-            ap_group = backend.create_dummy(name=ap_group_name, parent=root, size=0.05)
+            ap_group = backend.create_dummy(
+                name=ap_group_name, parent=root, size=0.05 * scale
+            )
             backend.ensure_layer(ap_group_name, visible=True)
             backend.add_node_to_layer(ap_group_name, ap_group)
             for ap in attach_points:
                 ap_m4 = math3d.attach_matrix_game_to_max_mat4(ap.matrix, scale=scale)
                 pt = backend.create_point_helper(
-                    name=f"ap_{ap.name}", mat4=ap_m4, parent=ap_group, size=0.05
+                    name=f"ap_{ap.name}", mat4=ap_m4, parent=ap_group, size=0.05 * scale
                 )
                 backend.add_node_to_layer(ap_group_name, pt)
                 metadata.write_bone_metadata(

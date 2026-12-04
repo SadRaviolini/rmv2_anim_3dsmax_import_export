@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from . import metadata, scene_layout
+from . import math3d, metadata, scene_layout
 from .max_backend import MaxSceneBackend
 
 BONE_INDEX_PROP = "rmv2_bone_index"
@@ -281,3 +281,45 @@ def resolve_matrix_index(
                 if backend.get_node_handle(bnode) == backend.get_node_handle(parent):
                     return idx
     return int(settings.matrix_index)
+
+
+def is_rigid_bone_parented(backend: MaxSceneBackend, mesh_node: Any) -> bool:
+    """Return True if `mesh_node` is rigidly parented to a non-cloth skeleton bone."""
+    parent = backend.get_node_parent(mesh_node)
+    if parent is not None and (
+        backend.is_bone_node(parent) or metadata.read_node_kind(backend, parent) == "BONE"
+    ):
+        skel = find_skeleton_root_for_bone(backend, parent)
+        if skel is None or not is_cloth_skeleton(backend, skel):
+            return True
+    settings = metadata.read_mesh_settings(backend, mesh_node)
+    return bool(settings.rigid_bone_attached)
+
+
+def bind_frames_in_game_space(
+    backend: MaxSceneBackend,
+    skeleton_root: Any,
+    scene_to_game_scale: float = 1.0,
+) -> dict[int, np.ndarray]:
+    """Return `{bone_index: 4x4 game-space bind transform}` in metres.
+
+    `scene_to_game_scale` multiplies scene translations to convert them into
+    game metres (pass `1.0 / import_scale` on import and `export_scale` on export).
+    """
+    conv = math3d.GAME_TO_MAX_M3
+    skel_world = backend.get_node_transform_mat4(skeleton_root)
+    inv_skel_world = np.linalg.inv(skel_world)
+    is_shifted = bool(np.any(np.abs(skel_world - np.eye(4)) > 1e-6))
+    s = float(scene_to_game_scale)
+    frames: dict[int, np.ndarray] = {}
+
+    for idx, bnode in bone_index_pairs(backend, skeleton_root):
+        bm4 = backend.get_node_transform_mat4(bnode)
+        if is_shifted:
+            bm4 = inv_skel_world @ bm4
+        m4 = np.eye(4, dtype=np.float64)
+        m4[:3, :3] = conv.T @ bm4[:3, :3] @ conv
+        m4[:3, 3] = (conv.T @ bm4[:3, 3]) * s
+        frames[int(idx)] = m4
+    return frames
+
