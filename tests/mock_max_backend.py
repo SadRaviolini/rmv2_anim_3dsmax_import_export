@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from max_rmv2 import math3d
+from max_rmv2 import math3d, smoothing
 from max_rmv2.max_backend import MaxSceneBackend
 
 
@@ -37,6 +37,9 @@ class MockNode:
     uv1: np.ndarray | None = None
     colours: np.ndarray | None = None
     normals: np.ndarray | None = None
+    smoothing_groups: np.ndarray | None = None
+    explicit_normals_applied: bool = False
+    normals_per_loop: bool = False
 
     # Rope data
     rope_positions: np.ndarray = field(
@@ -265,11 +268,55 @@ class MockMaxBackend(MaxSceneBackend):
         uv1: np.ndarray | None = None,
         colours: np.ndarray | None = None,
         normals: np.ndarray | None = None,
+        smoothing_groups: np.ndarray | None = None,
+        apply_explicit_normals: bool = True,
+        normals_per_loop: bool = False,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
         pos = np.asarray(positions, dtype=np.float32).reshape(-1, 3).copy()
         faces = np.asarray(tris, dtype=np.int32).reshape(-1, 3).copy()
+        nv = len(pos)
+        nf = len(faces)
+
+        if nf == 0:
+            sg_arr = np.zeros((0,), dtype=np.uint32)
+        elif smoothing_groups is not None and len(smoothing_groups) == nf:
+            sg_arr = np.asarray(smoothing_groups, dtype=np.uint32).reshape(-1).copy()
+        else:
+            sg_arr = smoothing.compute_smoothing_groups(
+                pos,
+                faces,
+                normals,
+                normals_per_loop=normals_per_loop,
+            )
+
+        stored_nrm: np.ndarray | None = None
+        explicit_applied = False
+        is_per_loop = bool(normals_per_loop)
+        if apply_explicit_normals and normals is not None and nf > 0:
+            nrm = np.asarray(normals, dtype=np.float32)
+            if nrm.ndim == 2 and nrm.shape[1] == 3 and len(nrm) > 0:
+                if normals_per_loop and nrm.shape[0] == nf * 3:
+                    is_per_loop = True
+                elif nrm.shape[0] == nv:
+                    is_per_loop = False
+                elif nrm.shape[0] == nf * 3:
+                    is_per_loop = True
+                else:
+                    nrm = np.zeros((0, 3), dtype=np.float32)
+                if len(nrm) > 0:
+                    finite = np.isfinite(nrm).all(axis=1)
+                    safe = np.where(finite[:, None], nrm.astype(np.float64), 0.0)
+                    lens = np.linalg.norm(safe, axis=1)
+                    valid = finite & (lens > 1e-6)
+                    if np.any(valid):
+                        denom = np.where(valid, lens, 1.0)[:, None]
+                        stored_nrm = np.where(
+                            valid[:, None], safe / denom, 0.0
+                        ).astype(np.float32)
+                        explicit_applied = True
+
         node = MockNode(
             handle=self._new_handle(),
             name=name,
@@ -281,37 +328,89 @@ class MockMaxBackend(MaxSceneBackend):
             colours=np.asarray(colours, dtype=np.float32).copy()
             if colours is not None
             else None,
-            normals=np.asarray(normals, dtype=np.float32).copy()
-            if normals is not None
-            else None,
+            normals=stored_nrm,
+            smoothing_groups=sg_arr,
+            explicit_normals_applied=explicit_applied,
+            normals_per_loop=is_per_loop,
         )
         self._attach_node(node, parent, world_mat4)
         return node
 
     @staticmethod
-    def _compute_smooth_normals(pos: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    def _compute_sg_normals(
+        pos: np.ndarray,
+        faces: np.ndarray,
+        smoothing_groups: np.ndarray | None,
+    ) -> np.ndarray:
         p = pos.astype(np.float64)
+        nf = len(faces)
+        if nf == 0:
+            return np.zeros((0, 3), dtype=np.float32)
         p0 = p[faces[:, 0]]
         p1 = p[faces[:, 1]]
         p2 = p[faces[:, 2]]
-        fn = np.cross(p1 - p0, p2 - p0)
-        v_nrm = np.zeros_like(p)
-        for c in range(3):
-            np.add.at(v_nrm, faces[:, c], fn)
-        norms = np.linalg.norm(v_nrm, axis=1, keepdims=True)
-        norms = np.where(norms > 1e-12, norms, 1.0)
-        return (v_nrm / norms).astype(np.float32)
+        fn_raw = np.cross(p1 - p0, p2 - p0)
+        fn_lens = np.linalg.norm(fn_raw, axis=1)
+        fn_valid = fn_lens > 1e-12
+        face_normals = np.where(
+            fn_valid[:, None],
+            fn_raw / np.where(fn_valid, fn_lens, 1.0)[:, None],
+            np.array([0.0, 0.0, 1.0]),
+        )
+
+        if smoothing_groups is None or len(smoothing_groups) != nf:
+            v_nrm = np.zeros_like(p)
+            for c in range(3):
+                np.add.at(v_nrm, faces[:, c], fn_raw)
+            v_lens = np.linalg.norm(v_nrm, axis=1)
+            v_unit = np.where(
+                (v_lens > 1e-12)[:, None],
+                v_nrm / np.where(v_lens > 1e-12, v_lens, 1.0)[:, None],
+                np.array([0.0, 0.0, 1.0]),
+            )
+            return v_unit[faces.ravel()].astype(np.float32)
+
+        vert_faces: dict[int, list[int]] = {}
+        for fi in range(nf):
+            for c in range(3):
+                vert_faces.setdefault(int(faces[fi, c]), []).append(fi)
+
+        out = np.empty((nf * 3, 3), dtype=np.float32)
+        for fi in range(nf):
+            sg_f = int(smoothing_groups[fi])
+            for c in range(3):
+                if sg_f == 0:
+                    out[fi * 3 + c] = face_normals[fi].astype(np.float32)
+                    continue
+                vi = int(faces[fi, c])
+                acc = np.zeros((3,), dtype=np.float64)
+                for gi in vert_faces.get(vi, (fi,)):
+                    if int(smoothing_groups[gi]) & sg_f:
+                        acc += fn_raw[gi]
+                alen = float(np.linalg.norm(acc))
+                if alen > 1e-12:
+                    out[fi * 3 + c] = (acc / alen).astype(np.float32)
+                else:
+                    out[fi * 3 + c] = face_normals[fi].astype(np.float32)
+        return out
 
     @staticmethod
     def _expand_channel(
         arr: np.ndarray | None,
         loop_vidx: np.ndarray,
+        nv: int,
         nl: int,
+        *,
+        per_loop: bool = False,
     ) -> np.ndarray | None:
         if arr is None or len(arr) == 0:
             return None
+        if per_loop and len(arr) == nl:
+            return arr.astype(np.float32).copy()
+        if len(arr) == nv:
+            return arr[loop_vidx].astype(np.float32)
         if len(arr) == nl:
-            return arr.astype(np.float32)
+            return arr.astype(np.float32).copy()
         return arr[loop_vidx].astype(np.float32)
 
     def extract_mesh_snapshot(
@@ -329,18 +428,32 @@ class MockMaxBackend(MaxSceneBackend):
 
         pos = node.positions.astype(np.float32).copy()
         faces = node.tris.astype(np.int32).copy()
+        orig_nv = len(pos)
         orig_nf = len(faces)
         orig_loop_vidx = faces.ravel().astype(np.int32)
         orig_nl = len(orig_loop_vidx)
 
-        uv0_l = self._expand_channel(node.uv0, orig_loop_vidx, orig_nl)
-        uv1_l = self._expand_channel(node.uv1, orig_loop_vidx, orig_nl)
-        col_l = self._expand_channel(node.colours, orig_loop_vidx, orig_nl)
-        if node.normals is not None and len(node.normals) > 0:
-            nrm_l = self._expand_channel(node.normals, orig_loop_vidx, orig_nl)
+        uv0_l = self._expand_channel(node.uv0, orig_loop_vidx, orig_nv, orig_nl)
+        uv1_l = self._expand_channel(node.uv1, orig_loop_vidx, orig_nv, orig_nl)
+        col_l = self._expand_channel(node.colours, orig_loop_vidx, orig_nv, orig_nl)
+
+        sg_fallback = self._compute_sg_normals(pos, faces, node.smoothing_groups)
+        if node.normals is not None and node.explicit_normals_applied and len(node.normals) > 0:
+            nrm_l = self._expand_channel(
+                node.normals,
+                orig_loop_vidx,
+                orig_nv,
+                orig_nl,
+                per_loop=node.normals_per_loop,
+            )
+            assert nrm_l is not None
+            lens = np.linalg.norm(nrm_l.astype(np.float64), axis=1)
+            deg_mask = lens <= 1e-6
+            if np.any(deg_mask):
+                nrm_l = nrm_l.copy()
+                nrm_l[deg_mask] = sg_fallback[deg_mask]
         else:
-            smooth = self._compute_smooth_normals(pos, faces)
-            nrm_l = smooth[orig_loop_vidx]
+            nrm_l = sg_fallback
         assert nrm_l is not None
 
         if decimate_ratio < 1.0 and orig_nf > 1:

@@ -21,6 +21,14 @@ Total War binary formats store positions and animation translations in **metres*
 
 ---
 
+## Normals & 3ds Max Smoothing Groups
+
+- Imported `.rigid_model_v2` (and legacy `.animatable_rigid_model` / `.rigid_model` / `.variant_part_mesh` / `.variant_weighted_mesh`) meshes automatically receive both **32-bit 3ds Max smoothing groups** and **explicit vertex normals** (`MeshNormalSpec` baked via `Edit_Normals`).
+- The smoothing-group solver welds coincident vertices across split UV seams and hard edges (independently of scene unit scale), separates hard creases and double-sided cards, assigns multi-bit masks on partial-crease slit islands, and falls back to geometric dihedral angles when a vertex format carries no normals (such as `VF_POSITION16`).
+- Keeping imported meshes as `Editable_Mesh` preserves both smoothing groups and explicit normals verbatim; converting to `Editable_Poly` or resetting normals retains the generated smoothing groups for crisp hard/smooth shading.
+
+---
+
 ## Requirements
 
 - **Autodesk 3ds Max 2025 or 2026** (ships with Python 3.11 and PySide6 6.5.3).

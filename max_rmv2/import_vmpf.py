@@ -92,14 +92,7 @@ def _import_part_mesh(
         if n > 0 and "colour" in channels
         else None
     )
-    normals = (
-        utils.normalize_rows(
-            math3d.game_to_max_points(norm_g),
-            fallback=(0.0, 0.0, 0.0),
-        )
-        if n > 0 and not np.allclose(norm_g, 0.0)
-        else None
-    )
+    normals = mesh_build.prepare_max_normals(norm_g) if n > 0 else None
 
     node = backend.create_mesh_node(
         name=name,

@@ -404,6 +404,8 @@ def import_file(
 
         stats = {"lods": 0, "meshes": 0, "vertices": 0, "triangles": 0}
         lod_pairs: list[tuple[int, Any]] = []
+        create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
+        import_explicit_normals = bool(opts.get("import_explicit_normals", True))
 
         for lod_index, lod in enumerate(lods):
             lod_level = int(lod.lod_level if rmv.version >= 7 else lod_index)
@@ -455,6 +457,8 @@ def import_file(
                         layer_name=lod_name,
                         skeleton_root=c_skel_root,
                         warnings=warnings,
+                        create_smoothing_groups=create_smoothing_groups,
+                        import_explicit_normals=import_explicit_normals,
                     )
                     weighted.append((cloth_skel, c_skel_root))
                 elif (rope := _rope_graph(model)) is not None:
@@ -504,6 +508,8 @@ def import_file(
                         layer_name=lod_name,
                         skeleton_root=None if attach_by_matrix_index else skel_root,
                         warnings=warnings,
+                        create_smoothing_groups=create_smoothing_groups,
+                        import_explicit_normals=import_explicit_normals,
                     )
                     if model.material.material_id == rf.MAT_CLOTH:
                         cloths.append((model, node))

@@ -13,7 +13,7 @@ from tw_formats import rmv2_format as rf
 from tw_formats import utils
 
 from . import materials as rmv2_materials
-from . import math3d, metadata, scene_layout, skeleton
+from . import math3d, mesh_build, metadata, scene_layout, skeleton
 from .max_backend import MaxSceneBackend, get_default_backend
 
 ARM_TEXTURE_SLOT_IDS: tuple[int, ...] = (
@@ -63,14 +63,7 @@ def build_arm_mesh_node(
         if n > 0 and arm_mesh.version >= 1
         else None
     )
-    normals = (
-        utils.normalize_rows(
-            math3d.game_to_max_points(arm_mesh.normals),
-            fallback=(0.0, 0.0, 0.0),
-        )
-        if n > 0 and not np.allclose(arm_mesh.normals, 0.0)
-        else None
-    )
+    normals = mesh_build.prepare_max_normals(arm_mesh.normals) if n > 0 else None
 
     world_mat4 = np.eye(4, dtype=np.float64)
     node = backend.create_mesh_node(

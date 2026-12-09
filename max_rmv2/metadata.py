@@ -121,6 +121,15 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "build_materials": "Create 3ds Max PhysicalMaterial preview materials wired to resolved DDS textures on disk.",
     "texture_root": "Root folder (typically an extracted 'data/' directory) searched when resolving relative texture paths.",
     "create_attach_empties": "Create Point helpers for attachment points embedded in RMV2 weighted materials.",
+    "create_smoothing_groups": (
+        "Compute and assign 32-bit 3ds Max smoothing groups from imported normals "
+        "(matching across split UV seams, separating hard edges, and falling back to "
+        "geometric dihedral angles when a vertex format has no normals)."
+    ),
+    "import_explicit_normals": (
+        "Bake imported vertex normals onto the Editable_Mesh via Edit_Normals / "
+        "MeshNormalSpec alongside smoothing groups to preserve exact game shading."
+    ),
     "high_precision": "Encode UV coordinates and weighted normals at higher float precision on export (RMV2 v6+).",
     "auto_lods": "Automatically decimate LOD0 into coarse LOD levels during export using the Model Root's LOD rules.",
     "auto_lod_count": "Number of LOD levels to generate when Auto-Generate LODs is enabled.",

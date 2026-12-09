@@ -10,12 +10,37 @@ import numpy as np
 from tw_formats import rmv2_format as rf
 from tw_formats import utils
 
-from . import math3d, metadata, skeleton
+from . import math3d, metadata, skeleton, smoothing
 from .max_backend import MaxSceneBackend
 
 
 class MeshBuildError(Exception):
     """Geometry that cannot be turned into a 3ds Max mesh."""
+
+
+def prepare_max_normals(game_normals: np.ndarray | None) -> np.ndarray | None:
+    """Transform game-space normals into sanitized 3ds Max unit vectors.
+
+    Filters out non-finite (NaN/Inf) rows before matrix transformation,
+    normalizes valid rows (length > 1e-6), preserves ``(0, 0, 0)`` on individual
+    degenerate vertices so explicit-normal application leaves those corners
+    unspecified to fall back on smoothing groups, and returns ``None`` if no
+    valid normal exists.
+    """
+    if game_normals is None:
+        return None
+    arr = np.asarray(game_normals, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 3 or len(arr) == 0:
+        return None
+    finite = np.isfinite(arr).all(axis=1)
+    safe_g = np.where(finite[:, None], arr, 0.0)
+    max_n = math3d.game_to_max_points(safe_g).astype(np.float64)
+    norms = np.linalg.norm(max_n, axis=1)
+    valid = finite & (norms > 1e-6)
+    if not np.any(valid):
+        return None
+    denom = np.where(valid, norms, 1.0)[:, None]
+    return np.where(valid[:, None], max_n / denom, 0.0).astype(np.float32)
 
 
 def store_pending_weights(
@@ -113,6 +138,8 @@ def build_mesh_node(
     layer_name: str | None = None,
     skeleton_root: Any | None = None,
     warnings: list[str] | None = None,
+    create_smoothing_groups: bool = True,
+    import_explicit_normals: bool = True,
 ) -> Any:
     """Build a 3ds Max Editable_Mesh from decoded RMV2 mesh data."""
     n = int(mesh_data.vertex_count)
@@ -144,13 +171,11 @@ def build_mesh_node(
         if n > 0 and rf.has_colour(mesh_data.raw_format, version)
         else None
     )
-    normals = (
-        utils.normalize_rows(
-            math3d.game_to_max_points(mesh_data.normals),
-            fallback=(0.0, 0.0, 0.0),
-        )
-        if n > 0 and not np.allclose(mesh_data.normals, 0.0)
-        else None
+    normals = prepare_max_normals(mesh_data.normals) if n > 0 else None
+    sg_arr = (
+        smoothing.compute_smoothing_groups(pos_max, tris_max, normals)
+        if create_smoothing_groups
+        else np.zeros((len(tris_max),), dtype=np.uint32)
     )
 
     world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
@@ -162,6 +187,8 @@ def build_mesh_node(
         uv1=uv1,
         colours=colours,
         normals=normals,
+        smoothing_groups=sg_arr,
+        apply_explicit_normals=bool(import_explicit_normals),
         world_mat4=world_mat4,
         parent=parent,
     )

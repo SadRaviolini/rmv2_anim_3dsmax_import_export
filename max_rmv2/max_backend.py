@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from . import math3d
+from . import math3d, smoothing
 
 _LOG = logging.getLogger(__name__)
 
@@ -178,10 +178,13 @@ class MaxSceneBackend(ABC):
         uv1: np.ndarray | None = None,
         colours: np.ndarray | None = None,
         normals: np.ndarray | None = None,
+        smoothing_groups: np.ndarray | None = None,
+        apply_explicit_normals: bool = True,
+        normals_per_loop: bool = False,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
-        """Create an Editable_Mesh node with 0-based topology, UVs, RGBA vertex colours, and explicit normals."""
+        """Create an Editable_Mesh node with 0-based topology, UVs, RGBA vertex colours, SGs, and explicit normals."""
 
     @abstractmethod
     def extract_mesh_snapshot(
@@ -524,6 +527,9 @@ class LiveMaxBackend(MaxSceneBackend):
         uv1: np.ndarray | None = None,
         colours: np.ndarray | None = None,
         normals: np.ndarray | None = None,
+        smoothing_groups: np.ndarray | None = None,
+        apply_explicit_normals: bool = True,
+        normals_per_loop: bool = False,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
@@ -589,44 +595,205 @@ class LiveMaxBackend(MaxSceneBackend):
                     rt.Point3(int(f[0]) + 1, int(f[1]) + 1, int(f[2]) + 1),
                 )
 
-        # Smooth all faces before baking normals
-        for fi in range(1, nf + 1):
-            rt.setFaceSmoothGroup(node, fi, 1)
+        # Apply computed 32-bit 3ds Max smoothing groups before baking explicit normals
+        if nf > 0:
+            if smoothing_groups is not None and len(smoothing_groups) == nf:
+                sg_arr = np.asarray(smoothing_groups, dtype=np.uint32).reshape(-1)
+            else:
+                sg_arr = smoothing.compute_smoothing_groups(
+                    pos,
+                    faces,
+                    normals,
+                    normals_per_loop=normals_per_loop,
+                )
+            set_sg = rt.setFaceSmoothGroup
+            to_int32 = smoothing.sg_uint32_to_max_int32
+            for fi in range(nf):
+                set_sg(node, fi + 1, to_int32(int(sg_arr[fi])))
         rt.update(node)
 
-        if normals is not None and nf > 0 and not np.allclose(normals, 0.0):
-            nrm = np.asarray(normals, dtype=np.float32)
-            prev_sel = list(rt.selection)
-            en = rt.Edit_Normals()
-            rt.addModifier(node, en)
-            try:
-                rt.select(node)
-                rt.setCommandPanelTaskMode(rt.Name("modify"))
-                rt.modPanel.setCurrentObject(en)
-                if nrm.shape == (nf * 3, 3):
-                    all_nids = rt.BitArray()
-                    for idx in range(1, int(en.GetNumNormals(node=node)) + 1):
-                        all_nids[idx] = True
-                    en.Break(selection=all_nids, node=node)
-                for fi in range(nf):
-                    for ci in range(3):
-                        nid = int(en.GetNormalID(fi + 1, ci + 1, node=node))
-                        vec = nrm[fi * 3 + ci] if nrm.shape == (nf * 3, 3) else nrm[int(faces[fi, ci])]
-                        en.SetNormal(
-                            nid,
-                            rt.Point3(float(vec[0]), float(vec[1]), float(vec[2])),
-                            node=node,
-                        )
-                        en.SetNormalExplicit(nid, explicit=True, node=node)
-                rt.convertToMesh(node)
-            finally:
-                self.set_selection(prev_sel)
+        if apply_explicit_normals and normals is not None and nf > 0:
+            self._apply_explicit_normals(
+                node,
+                faces,
+                normals,
+                nv=nv,
+                normals_per_loop=normals_per_loop,
+            )
 
         if parent is not None:
             node.parent = parent
         if world_mat4 is not None:
             self.set_node_transform_mat4(node, world_mat4)
         return node
+
+    def _apply_set_normal_fallback(
+        self,
+        node: Any,
+        faces: np.ndarray,
+        unit_nrm: np.ndarray,
+        valid_mask: np.ndarray,
+        *,
+        nv: int,
+        is_per_loop: bool,
+    ) -> None:
+        """Fallback explicit normal write via ``rt.setNormal`` for headless/batch sessions."""
+        rt = self._rt
+        set_vtx_nrm = rt.setNormal
+        pt3 = rt.Point3
+        if not is_per_loop:
+            for vi in range(nv):
+                if valid_mask[vi]:
+                    vec = unit_nrm[vi]
+                    set_vtx_nrm(
+                        node,
+                        vi + 1,
+                        pt3(float(vec[0]), float(vec[1]), float(vec[2])),
+                    )
+        else:
+            nf = len(faces)
+            acc = np.zeros((nv, 3), dtype=np.float64)
+            counts = np.zeros((nv,), dtype=np.int32)
+            for fi in range(nf):
+                for ci in range(3):
+                    li = fi * 3 + ci
+                    if valid_mask[li]:
+                        vi = int(faces[fi, ci])
+                        acc[vi] += unit_nrm[li]
+                        counts[vi] += 1
+            for vi in range(nv):
+                if counts[vi] > 0:
+                    vec = acc[vi]
+                    nlen = float(np.linalg.norm(vec))
+                    if nlen > 1e-6:
+                        vec = vec / nlen
+                        set_vtx_nrm(
+                            node,
+                            vi + 1,
+                            pt3(float(vec[0]), float(vec[1]), float(vec[2])),
+                        )
+        rt.update(node)
+
+    def _apply_explicit_normals(
+        self,
+        node: Any,
+        faces: np.ndarray,
+        normals: np.ndarray,
+        *,
+        nv: int,
+        normals_per_loop: bool = False,
+    ) -> None:
+        """Bake sanitized explicit normals onto ``node`` using ``Edit_Normals``."""
+        rt = self._rt
+        nf = len(faces)
+        if nf <= 0:
+            return
+        nrm = np.asarray(normals, dtype=np.float32)
+        if nrm.ndim != 2 or nrm.shape[1] != 3 or len(nrm) == 0:
+            return
+
+        if normals_per_loop and nrm.shape[0] == nf * 3:
+            is_per_loop = True
+        elif nrm.shape[0] == nv:
+            is_per_loop = False
+        elif nrm.shape[0] == nf * 3:
+            is_per_loop = True
+        else:
+            return
+
+        finite = np.isfinite(nrm).all(axis=1)
+        safe = np.where(finite[:, None], nrm.astype(np.float64), 0.0)
+        lens = np.linalg.norm(safe, axis=1)
+        valid_mask = finite & (lens > 1e-6)
+        if not np.any(valid_mask):
+            return
+        denom = np.where(valid_mask, lens, 1.0)[:, None]
+        unit_nrm = np.where(valid_mask[:, None], safe / denom, 0.0).astype(np.float32)
+        all_valid = bool(np.all(valid_mask))
+
+        prev_sel = list(rt.selection)
+        prev_mode = (
+            rt.getCommandPanelTaskMode() if hasattr(rt, "getCommandPanelTaskMode") else None
+        )
+        en = None
+        try:
+            if hasattr(rt, "setCommandPanelTaskMode"):
+                try:
+                    rt.setCommandPanelTaskMode(rt.Name("modify"))
+                except (RuntimeError, AttributeError):
+                    pass
+            rt.select(node)
+            en = rt.Edit_Normals()
+            try:
+                rt.modPanel.addModToSelection(en)
+            except (RuntimeError, AttributeError):
+                rt.addModifier(node, en)
+                rt.modPanel.setCurrentObject(en)
+
+            num_normals = int(en.GetNumNormals(node=node))
+            if num_normals <= 0:
+                en.RebuildNormals(node=node)
+                num_normals = int(en.GetNumNormals(node=node))
+
+            if num_normals <= 0:
+                try:
+                    rt.deleteModifier(node, en)
+                except (RuntimeError, AttributeError):
+                    pass
+                self._apply_set_normal_fallback(
+                    node, faces, unit_nrm, valid_mask, nv=nv, is_per_loop=is_per_loop
+                )
+                return
+
+            if is_per_loop:
+                all_nids = rt.execute(f"#{{1..{num_normals}}}")
+                en.Break(selection=all_nids, node=node)
+                num_normals = int(en.GetNumNormals(node=node))
+
+            if all_valid and num_normals > 0:
+                all_nids = rt.execute(f"#{{1..{num_normals}}}")
+                en.Specify(selection=all_nids, node=node)
+                en.MakeExplicit(selection=all_nids, node=node)
+
+            get_nid = en.GetNormalID
+            set_spec = en.SetFaceNormalSpecified
+            set_exp = en.SetNormalExplicit
+            set_nrm = en.SetNormal
+            pt3 = rt.Point3
+
+            written_nids: set[int] = set()
+            for fi in range(nf):
+                f1 = fi + 1
+                for ci in range(3):
+                    c1 = ci + 1
+                    idx = fi * 3 + ci if is_per_loop else int(faces[fi, ci])
+                    if not valid_mask[idx]:
+                        set_spec(f1, c1, specified=False, node=node)
+                        continue
+                    set_spec(f1, c1, specified=True, node=node)
+                    nid = int(get_nid(f1, c1, node=node))
+                    if nid > 0 and nid not in written_nids:
+                        vec = unit_nrm[idx]
+                        set_nrm(
+                            nid,
+                            pt3(float(vec[0]), float(vec[1]), float(vec[2])),
+                            node=node,
+                        )
+                        set_exp(nid, explicit=True, node=node)
+                        written_nids.add(nid)
+
+            try:
+                rt.collapseStack(node)
+            except (RuntimeError, AttributeError):
+                rt.convertToMesh(node)
+            rt.update(node)
+        finally:
+            if prev_mode is not None and hasattr(rt, "setCommandPanelTaskMode"):
+                try:
+                    rt.setCommandPanelTaskMode(prev_mode)
+                except (RuntimeError, AttributeError):
+                    pass
+            self.set_selection(prev_sel)
 
     def extract_mesh_snapshot(
         self,
@@ -715,28 +882,58 @@ class LiveMaxBackend(MaxSceneBackend):
             # Read explicit/corner normals via temporary mesh copy + Edit_Normals
             normals = np.zeros((nf * 3, 3), dtype=np.float32)
             prev_sel = list(rt.selection)
+            prev_mode = (
+                rt.getCommandPanelTaskMode() if hasattr(rt, "getCommandPanelTaskMode") else None
+            )
             try:
                 tmp_node = rt.Editable_Mesh()
                 tmp_node.mesh = snap
-                en = rt.Edit_Normals()
-                rt.addModifier(tmp_node, en)
+                if hasattr(rt, "setCommandPanelTaskMode"):
+                    try:
+                        rt.setCommandPanelTaskMode(rt.Name("modify"))
+                    except (RuntimeError, AttributeError):
+                        pass
                 rt.select(tmp_node)
-                rt.setCommandPanelTaskMode(rt.Name("modify"))
-                rt.modPanel.setCurrentObject(en)
+                en = rt.Edit_Normals()
+                try:
+                    rt.modPanel.addModToSelection(en)
+                except (RuntimeError, AttributeError):
+                    rt.addModifier(tmp_node, en)
+                    rt.modPanel.setCurrentObject(en)
+
+                num_normals = int(en.GetNumNormals(node=tmp_node))
+                if num_normals <= 0:
+                    en.RebuildNormals(node=tmp_node)
+                    num_normals = int(en.GetNumNormals(node=tmp_node))
+                if num_normals <= 0:
+                    raise RuntimeError("Edit_Normals produced 0 normals")
+
+                get_nid = en.GetNormalID
+                get_nrm = en.GetNormal
+                get_vtx_nrm = rt.getNormal
                 for fi in range(nf):
+                    f1 = fi + 1
                     for ci in range(3):
-                        nid = int(en.GetNormalID(fi + 1, ci + 1, node=tmp_node))
-                        vec = en.GetNormal(nid, node=tmp_node)
+                        nid = int(get_nid(f1, ci + 1, node=tmp_node))
+                        vec = get_nrm(nid, node=tmp_node) if nid > 0 else None
+                        if vec is None:
+                            vec = get_vtx_nrm(snap, int(tris[fi, ci]) + 1)
                         normals[fi * 3 + ci] = (float(vec.x), float(vec.y), float(vec.z))
             except (RuntimeError, AttributeError, ValueError):
                 # Fallback to per-vertex normals on snap
+                get_vtx_nrm = rt.getNormal
                 for fi in range(nf):
                     for ci in range(3):
-                        vec = rt.getNormal(snap, int(tris[fi, ci]) + 1)
+                        vec = get_vtx_nrm(snap, int(tris[fi, ci]) + 1)
                         normals[fi * 3 + ci] = (float(vec.x), float(vec.y), float(vec.z))
             finally:
                 if tmp_node is not None and rt.isValidNode(tmp_node):
                     rt.delete(tmp_node)
+                if prev_mode is not None and hasattr(rt, "setCommandPanelTaskMode"):
+                    try:
+                        rt.setCommandPanelTaskMode(prev_mode)
+                    except (RuntimeError, AttributeError):
+                        pass
                 self.set_selection(prev_sel)
 
             return {

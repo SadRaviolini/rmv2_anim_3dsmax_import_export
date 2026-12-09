@@ -284,6 +284,26 @@ class ImportRmv2Dialog(_BaseIoDialog):
         _set_tip(self.attach_empties_check, metadata.FIELD_TOOLTIPS["create_attach_empties"])
         form.addRow("", self.attach_empties_check)
 
+        self.create_smoothing_groups_check = QtWidgets.QCheckBox(
+            "Create 3ds Max smoothing groups", self
+        )
+        self.create_smoothing_groups_check.setChecked(True)
+        _set_tip(
+            self.create_smoothing_groups_check,
+            metadata.FIELD_TOOLTIPS["create_smoothing_groups"],
+        )
+        form.addRow("", self.create_smoothing_groups_check)
+
+        self.import_explicit_normals_check = QtWidgets.QCheckBox(
+            "Import explicit vertex normals", self
+        )
+        self.import_explicit_normals_check.setChecked(True)
+        _set_tip(
+            self.import_explicit_normals_check,
+            metadata.FIELD_TOOLTIPS["import_explicit_normals"],
+        )
+        form.addRow("", self.import_explicit_normals_check)
+
         layout.addLayout(form)
         self._add_ok_cancel(layout, "Missing File", "Select a .rigid_model_v2 file to import.")
 
@@ -296,6 +316,12 @@ class ImportRmv2Dialog(_BaseIoDialog):
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
             "create_attach_empties": bool(self.attach_empties_check.isChecked()),
+            "create_smoothing_groups": bool(
+                self.create_smoothing_groups_check.isChecked()
+            ),
+            "import_explicit_normals": bool(
+                self.import_explicit_normals_check.isChecked()
+            ),
         }
 
 

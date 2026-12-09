@@ -72,6 +72,8 @@ def test_all_12_dialogs_and_tooltips(qtbot) -> None:
         "build_materials": True,
         "texture_root": "/tmp/tex",
         "create_attach_empties": True,
+        "create_smoothing_groups": True,
+        "import_explicit_normals": True,
     }
 
     exp_rmv = ExportRmv2Dialog(
