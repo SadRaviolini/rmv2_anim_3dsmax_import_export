@@ -34,6 +34,7 @@ def _import_part_mesh(
     attach_skeleton: bool,
     extra: dict[str, Any],
     warnings: list[str],
+    import_as_editable_poly: bool = False,
 ) -> tuple[Any, int, int]:
     channels = vf.decode_vertices(vmpf, part)
     n = int(part.vertex_count)
@@ -102,6 +103,7 @@ def _import_part_mesh(
         uv1=uv1,
         colours=colours,
         normals=normals,
+        import_as_editable_poly=import_as_editable_poly,
         world_mat4=np.eye(4, dtype=np.float64),
         parent=lod_node,
     )
@@ -265,6 +267,8 @@ def import_file(
         if vmpf.declared_totals is not None:
             root_extra["vmpf_declared_totals"] = [int(v) for v in vmpf.declared_totals]
 
+        import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
+
         if is_library:
             lod_name = f"{stem}_lod0"
             lod_node = scene_layout.new_lod(backend, root, lod_name, level=0, scale=scale)
@@ -286,6 +290,7 @@ def import_file(
                     attach_skeleton=attach_skeleton,
                     extra=extra,
                     warnings=warnings,
+                    import_as_editable_poly=import_as_editable_poly,
                 )
                 total_verts += vc
                 total_tris += tc
@@ -312,6 +317,7 @@ def import_file(
                     attach_skeleton=attach_skeleton,
                     extra=extra,
                     warnings=warnings,
+                    import_as_editable_poly=import_as_editable_poly,
                 )
                 total_verts += vc
                 total_tris += tc

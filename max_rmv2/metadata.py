@@ -118,7 +118,11 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "source": "Choose whether to export the RMV2 root helper containing the selection, or only the selected meshes.",
     "import_lods": "Import all LOD levels from the file or only LOD0 (highest detail).",
     "attach_skeleton": "Automatically bind imported meshes to an existing Total War skeleton in the scene or selection.",
-    "build_materials": "Create 3ds Max PhysicalMaterial preview materials wired to resolved DDS textures on disk.",
+    "build_materials": (
+        "Create viewport preview materials wired to resolved DDS textures on disk "
+        "(creates Standard (Legacy) materials when the active 3ds Max renderer is "
+        "Scanline, or PhysicalMaterial otherwise)."
+    ),
     "texture_root": "Root folder (typically an extracted 'data/' directory) searched when resolving relative texture paths.",
     "create_attach_empties": "Create Point helpers for attachment points embedded in RMV2 weighted materials.",
     "create_smoothing_groups": (
@@ -129,6 +133,10 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "import_explicit_normals": (
         "Bake imported vertex normals onto the Editable_Mesh via Edit_Normals / "
         "MeshNormalSpec alongside smoothing groups to preserve exact game shading."
+    ),
+    "import_as_editable_poly": (
+        "Convert imported meshes from Editable Mesh to Editable Poly after applying "
+        "smoothing groups and explicit vertex normals."
     ),
     "high_precision": "Encode UV coordinates and weighted normals at higher float precision on export (RMV2 v6+).",
     "auto_lods": "Automatically decimate LOD0 into coarse LOD levels during export using the Model Root's LOD rules.",

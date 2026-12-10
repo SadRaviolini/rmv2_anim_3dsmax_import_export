@@ -74,6 +74,7 @@ def test_all_12_dialogs_and_tooltips(qtbot) -> None:
         "create_attach_empties": True,
         "create_smoothing_groups": True,
         "import_explicit_normals": True,
+        "import_as_editable_poly": False,
     }
 
     exp_rmv = ExportRmv2Dialog(
@@ -131,6 +132,24 @@ def test_all_12_dialogs_and_tooltips(qtbot) -> None:
         opts = dlg.get_options()  # type: ignore[attr-defined]
         assert "auto_unit_scale" in opts
         assert "Inches" in dlg.unit_label.text()  # type: ignore[attr-defined]
+        if isinstance(
+            dlg,
+            (ImportRmv2Dialog, ImportArmDialog, ImportVmpfDialog, ImportVwmDialog, ImportRmaDialog),
+        ):
+            assert opts.get("import_as_editable_poly") is False
+        if isinstance(
+            dlg,
+            (ImportRmv2Dialog, ImportArmDialog, ImportVwmDialog, ImportRmaDialog),
+        ):
+            assert "PhysicalMaterial" in dlg.build_materials_check.text()
+
+    scanline_backend = MockMaxBackend(renderer_name="Default_Scanline_Renderer")
+    imp_scanline = ImportRmv2Dialog(backend=scanline_backend, initial_path="/tmp/p.rigid_model_v2")
+    qtbot.addWidget(imp_scanline)
+    _assert_interactive_widgets_have_tooltips(imp_scanline)
+    assert "Standard (Legacy)" in imp_scanline.build_materials_check.text()
+    imp_scanline.import_as_editable_poly_check.setChecked(True)
+    assert imp_scanline.get_options()["import_as_editable_poly"] is True
 
 
 def test_dock_widget_selection_sync_capabilities_tooltips_and_qsettings(

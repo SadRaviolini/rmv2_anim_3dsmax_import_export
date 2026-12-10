@@ -40,11 +40,14 @@ def build_material(
     textures: list[tuple[int, str]],
     alpha_mode: str = "OPAQUE",
     texture_root: str = "",
+    prefer_standard_for_scanline: bool = True,
 ) -> Any:
-    """Create and return a 3ds Max PhysicalMaterial preview from RMV2 texture slots.
+    """Create and return a 3ds Max preview material from RMV2 texture slots.
 
-    Note: The created material is for viewport preview only; the exporter reads
-    exact pack-relative texture paths from `MeshSettings.textures` in AppData.
+    Creates a ``Standard (Legacy)`` material when the active 3ds Max renderer
+    is Scanline (and ``prefer_standard_for_scanline`` is True), or a
+    ``PhysicalMaterial`` otherwise (such as Arnold).  The exporter always reads
+    exact pack-relative texture paths from ``MeshSettings.textures`` in AppData.
     """
     by_type = {int(ttype): path for ttype, path in textures if path}
 
@@ -59,7 +62,12 @@ def build_material(
     specular_path = _resolve(_TT_SPECULAR)
     mask_path = _resolve(_TT_MASK)
 
-    return backend.create_pbr_material(
+    factory = (
+        backend.create_standard_material
+        if prefer_standard_for_scanline and backend.is_scanline_renderer()
+        else backend.create_pbr_material
+    )
+    return factory(
         name=name,
         base_color_path=base_color_path,
         normal_path=normal_path,

@@ -406,6 +406,7 @@ def import_file(
         lod_pairs: list[tuple[int, Any]] = []
         create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
         import_explicit_normals = bool(opts.get("import_explicit_normals", True))
+        import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
 
         for lod_index, lod in enumerate(lods):
             lod_level = int(lod.lod_level if rmv.version >= 7 else lod_index)
@@ -459,6 +460,7 @@ def import_file(
                         warnings=warnings,
                         create_smoothing_groups=create_smoothing_groups,
                         import_explicit_normals=import_explicit_normals,
+                        import_as_editable_poly=import_as_editable_poly,
                     )
                     weighted.append((cloth_skel, c_skel_root))
                 elif (rope := _rope_graph(model)) is not None:
@@ -490,6 +492,7 @@ def import_file(
                         name=name,
                         positions=np.zeros((0, 3), dtype=np.float32),
                         tris=np.zeros((0, 3), dtype=np.int32),
+                        import_as_editable_poly=import_as_editable_poly,
                         world_mat4=world_mat4,
                         parent=lod_node,
                     )
@@ -510,6 +513,7 @@ def import_file(
                         warnings=warnings,
                         create_smoothing_groups=create_smoothing_groups,
                         import_explicit_normals=import_explicit_normals,
+                        import_as_editable_poly=import_as_editable_poly,
                     )
                     if model.material.material_id == rf.MAT_CLOTH:
                         cloths.append((model, node))

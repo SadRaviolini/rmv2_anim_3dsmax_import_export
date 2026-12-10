@@ -74,6 +74,7 @@ def build_arm_mesh_node(
         uv1=uv1,
         colours=colours,
         normals=normals,
+        import_as_editable_poly=bool(opts.get("import_as_editable_poly", False)),
         world_mat4=world_mat4,
         parent=parent,
     )

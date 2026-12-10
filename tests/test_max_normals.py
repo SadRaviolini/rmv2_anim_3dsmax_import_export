@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,6 +14,7 @@ import pytest
 from max_rmv2 import (
     export_rmv2,
     import_rmv2,
+    materials,
     math3d,
     mesh_build,
     scene_layout,
@@ -630,10 +632,14 @@ class _FakeBitArray:
 
 class _FakeName:
     def __init__(self, value: str) -> None:
+        self.raw = value
         self.value = value.lower()
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _FakeName) and self.value == other.value
+
+    def __str__(self) -> str:
+        return self.raw
 
 
 class _FakeNode:
@@ -649,6 +655,8 @@ class _FakeNode:
         self.fallback_vertex_normals: dict[int, tuple[float, float, float]] = {}
         # Baked MeshNormalSpec: (face_1based, corner_1based) -> tuple[float, float, float]
         self.baked_corner_normals: dict[tuple[int, int], tuple[float, float, float]] = {}
+        self.is_poly: bool = False
+        self.material: object = None
         self.valid = True
         self.inode = SimpleNamespace(handle=handle)
 
@@ -815,7 +823,12 @@ class _FakeEditNormals:
 
 
 class _FakeMaxRuntime:
-    def __init__(self, *, headless_no_normals: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        headless_no_normals: bool = False,
+        renderer_name: str = "Arnold",
+    ) -> None:
         self.headless_no_normals = headless_no_normals
         self.task_mode = _FakeName("create")
         self.selection: list[_FakeNode] = []
@@ -825,9 +838,14 @@ class _FakeMaxRuntime:
         self.set_normal_calls: list[tuple[int, tuple[float, float, float]]] = []
         self.collapse_calls: int = 0
         self.convert_calls: int = 0
+        self.convert_poly_calls: int = 0
         self.update_calls: int = 0
         self.task_mode_history: list[str] = []
         self.last_edit_normals: _FakeEditNormals | None = None
+        self.renderers = SimpleNamespace(
+            current=SimpleNamespace(class_name=renderer_name),
+        )
+        self.show_texture_calls: list[tuple[object, bool]] = []
 
         self.meshop = SimpleNamespace(
             setNumMaps=lambda *a, **kw: None,
@@ -929,6 +947,37 @@ class _FakeMaxRuntime:
     def convertToMesh(self, node: _FakeNode) -> None:
         self.convert_calls += 1
         self.collapseStack(node)
+        node.is_poly = False
+
+    def convertToPoly(self, node: _FakeNode) -> None:
+        self.convert_poly_calls += 1
+        self.collapseStack(node)
+        node.is_poly = True
+
+    def classOf(self, obj: object) -> _FakeName:
+        if isinstance(obj, _FakeNode):
+            return _FakeName("Editable_Poly" if obj.is_poly else "Editable_Mesh")
+        if hasattr(obj, "class_name"):
+            return _FakeName(str(obj.class_name))
+        return _FakeName(type(obj).__name__)
+
+    def getFaceSmoothGroup(self, node: _FakeNode, face_1: int) -> int:
+        return int(node.smooth_groups.get(int(face_1), 0))
+
+    def BitmapTexture(self, **kwargs) -> SimpleNamespace:
+        return SimpleNamespace(class_name="Bitmaptexture", **kwargs)
+
+    def Normal_Bump(self, **kwargs) -> SimpleNamespace:
+        return SimpleNamespace(class_name="Normal_Bump", **kwargs)
+
+    def PhysicalMaterial(self, **kwargs) -> SimpleNamespace:
+        return SimpleNamespace(class_name="PhysicalMaterial", **kwargs)
+
+    def Standardmaterial(self, **kwargs) -> SimpleNamespace:
+        return SimpleNamespace(class_name="Standardmaterial", **kwargs)
+
+    def showTextureMap(self, mat: object, flag: bool = True) -> None:
+        self.show_texture_calls.append((mat, bool(flag)))
 
     def update(self, node: _FakeNode) -> None:
         _ = node
@@ -966,8 +1015,16 @@ class _FakeMaxRuntime:
             self.objects.remove(node)
 
 
-def _install_fake_backend(monkeypatch, *, headless_no_normals: bool = False):
-    rt = _FakeMaxRuntime(headless_no_normals=headless_no_normals)
+def _install_fake_backend(
+    monkeypatch,
+    *,
+    headless_no_normals: bool = False,
+    renderer_name: str = "Arnold",
+):
+    rt = _FakeMaxRuntime(
+        headless_no_normals=headless_no_normals,
+        renderer_name=renderer_name,
+    )
     fake_pymxs = types.ModuleType("pymxs")
     fake_pymxs.runtime = rt  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "pymxs", fake_pymxs)
@@ -1078,3 +1135,255 @@ def test_live_backend_extract_mesh_snapshot_explicit_and_fallback(monkeypatch) -
     assert snap_fb is not None
     np.testing.assert_allclose(snap_fb["normals"], nrm[tris.ravel()], atol=1e-6)
     assert rt.task_mode == _FakeName("create")
+
+
+# ---------------------------------------------------------------------------
+# 5. Beech RMV2 normals/SGs, Editable Poly conversion, and Scanline materials
+# ---------------------------------------------------------------------------
+
+
+def _max_coincident_normal_angle_deg(pos: np.ndarray, nrm: np.ndarray) -> float:
+    buckets: dict[tuple[int, int, int], list[np.ndarray]] = {}
+    q = np.round(pos.astype(np.float64) * 1e5).astype(np.int64)
+    for vi in range(len(pos)):
+        key = (int(q[vi, 0]), int(q[vi, 1]), int(q[vi, 2]))
+        vec = nrm[vi].astype(np.float64)
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-8:
+            buckets.setdefault(key, []).append(vec / norm)
+    max_deg = 0.0
+    for vecs in buckets.values():
+        if len(vecs) < 2:
+            continue
+        base = vecs[0]
+        for other in vecs[1:]:
+            dot = max(-1.0, min(1.0, float(np.dot(base, other))))
+            deg = math.degrees(math.acos(dot))
+            max_deg = max(max_deg, deg)
+    return max_deg
+
+
+def test_beech_a_all_lods_subobjects_normals_and_smoothing_groups() -> None:
+    beech_path = (
+        Path(__file__).resolve().parent / "Rome_2_Vegetation_Beech" / "beech_a.rigid_model_v2"
+    )
+    assert beech_path.is_file()
+    raw_rmv = rf.load(beech_path.read_bytes())
+
+    # Confirm in the raw RMV2 asset why LOD0 subobjects get SG {1}:
+    # LOD0[0] has continuous normals across all UV seam splits (< 0.1 deg),
+    # and LOD0[1] leaf cards share continuous canopy normals (0.0 deg),
+    # whereas LOD1[0] and LOD2[0] contain hard normal creases (~180 deg).
+    assert _max_coincident_normal_angle_deg(
+        raw_rmv.lods[0].models[0].mesh.positions,
+        raw_rmv.lods[0].models[0].mesh.normals,
+    ) < 0.1
+    assert _max_coincident_normal_angle_deg(
+        raw_rmv.lods[0].models[1].mesh.positions,
+        raw_rmv.lods[0].models[1].mesh.normals,
+    ) < 0.1
+    assert _max_coincident_normal_angle_deg(
+        raw_rmv.lods[1].models[0].mesh.positions,
+        raw_rmv.lods[1].models[0].mesh.normals,
+    ) > 150.0
+    assert _max_coincident_normal_angle_deg(
+        raw_rmv.lods[2].models[0].mesh.positions,
+        raw_rmv.lods[2].models[0].mesh.normals,
+    ) > 150.0
+
+    backend = MockMaxBackend(system_unit_type="inches", system_unit_scale=1.0)
+    root, stats, _ = import_rmv2.import_file(
+        backend,
+        str(beech_path),
+        {
+            "import_lods": "ALL",
+            "build_materials": False,
+            "create_smoothing_groups": True,
+            "import_explicit_normals": True,
+        },
+    )
+    assert stats["meshes"] == 7
+    lod_pairs = scene_layout.lod_children(backend, root)
+    assert len(lod_pairs) == 4
+
+    expected_face_counts = {
+        (0, 0): 1719,
+        (0, 1): 952,
+        (1, 0): 1033,
+        (1, 1): 953,
+        (2, 0): 386,
+        (2, 1): 952,
+        (3, 0): 2,
+    }
+    expected_multi_sg = {(1, 0): 5, (2, 0): 7}
+
+    for lod_idx, lod_node in lod_pairs:
+        meshes = scene_layout.mesh_nodes_under_root(backend, lod_node)
+        assert len(meshes) == len(raw_rmv.lods[lod_idx].models)
+        for sub_idx, node in enumerate(meshes):
+            dec_mesh = raw_rmv.lods[lod_idx].models[sub_idx].mesh
+            nf = len(node.tris)
+            assert nf == expected_face_counts[(lod_idx, sub_idx)]
+            sgs = node.smoothing_groups
+            assert sgs is not None and len(sgs) == nf
+            unique_sgs = {int(v) for v in sgs}
+            assert 0 not in unique_sgs
+
+            has_normals = (
+                dec_mesh.normals is not None
+                and len(dec_mesh.normals) == len(dec_mesh.positions)
+                and bool(np.any(np.linalg.norm(dec_mesh.normals, axis=1) > 1e-6))
+            )
+            assert node.explicit_normals_applied is has_normals
+
+            snap = backend.extract_mesh_snapshot(node)
+            assert snap is not None
+            if has_normals:
+                expected_max = utils.normalize_rows(math3d.game_to_max_points(dec_mesh.normals))
+                np.testing.assert_allclose(
+                    snap["normals"], expected_max[snap["loop_vidx"]], atol=0.025
+                )
+
+            if (lod_idx, sub_idx) in expected_multi_sg:
+                assert len(unique_sgs) == expected_multi_sg[(lod_idx, sub_idx)]
+                assert max(v.bit_count() for v in unique_sgs) <= 2
+            else:
+                assert unique_sgs == {1}
+
+
+def test_beech_a_editable_poly_and_scanline_standard_materials() -> None:
+    beech_path = (
+        Path(__file__).resolve().parent / "Rome_2_Vegetation_Beech" / "beech_a.rigid_model_v2"
+    )
+    backend_scan = MockMaxBackend(
+        system_unit_type="inches",
+        system_unit_scale=1.0,
+        renderer_name="Default_Scanline_Renderer",
+    )
+    assert backend_scan.is_scanline_renderer() is True
+
+    root_scan, stats_scan, _ = import_rmv2.import_file(
+        backend_scan,
+        str(beech_path),
+        {
+            "import_lods": "ALL",
+            "build_materials": True,
+            "import_as_editable_poly": True,
+        },
+    )
+    assert stats_scan["meshes"] == 7
+    scan_meshes = scene_layout.mesh_nodes_under_root(backend_scan, root_scan)
+    assert len(scan_meshes) == 7
+    for node in scan_meshes:
+        assert node.mesh_type == "EDITABLE_POLY"
+        assert node.smoothing_groups is not None
+        assert len(node.smoothing_groups) == len(node.tris)
+        assert node.material is not None
+        assert node.material["material_type"] == "STANDARD"
+
+    backend_arnold = MockMaxBackend(
+        system_unit_type="inches",
+        system_unit_scale=1.0,
+        renderer_name="Arnold",
+    )
+    assert backend_arnold.is_scanline_renderer() is False
+    root_arn, _, _ = import_rmv2.import_file(
+        backend_arnold,
+        str(beech_path),
+        {
+            "import_lods": "FIRST",
+            "build_materials": True,
+            "import_as_editable_poly": False,
+        },
+    )
+    arn_meshes = scene_layout.mesh_nodes_under_root(backend_arnold, root_arn)
+    assert len(arn_meshes) == 2
+    for node in arn_meshes:
+        assert node.mesh_type == "EDITABLE_MESH"
+        assert node.material is not None
+        assert node.material["material_type"] == "PHYSICAL"
+
+
+def test_live_backend_editable_poly_preserves_sgs_and_normals(monkeypatch) -> None:
+    backend, rt = _install_fake_backend(monkeypatch)
+    pos, tris, nrm = _make_hard_24_vert_cube()
+    sgs = smoothing.compute_smoothing_groups(pos, tris, nrm)
+
+    node = backend.create_mesh_node(
+        "poly_cube",
+        pos,
+        tris,
+        normals=nrm,
+        smoothing_groups=sgs,
+        import_as_editable_poly=True,
+    )
+    assert node.is_poly is True
+    assert rt.convert_poly_calls == 1
+    assert str(rt.classOf(node)) == "Editable_Poly"
+    assert len(node.smooth_groups) == len(tris)
+    assert {node.smooth_groups[i + 1] for i in range(len(tris))} == {int(v) for v in sgs}
+
+    snap = backend.extract_mesh_snapshot(node)
+    assert snap is not None
+    np.testing.assert_allclose(snap["normals"], nrm[tris.ravel()], atol=1e-6)
+    assert rt.task_mode == _FakeName("create")
+
+
+def test_live_backend_scanline_standard_vs_arnold_physical_material(monkeypatch, tmp_path) -> None:
+    tex_paths = {}
+    for slot in ("diff", "norm", "spec", "gloss", "mask"):
+        p = tmp_path / f"{slot}.dds"
+        p.write_bytes(b"DDS ")
+        tex_paths[slot] = str(p)
+
+    # Scanline renderer -> Standardmaterial (Standard Legacy)
+    scan_backend, scan_rt = _install_fake_backend(
+        monkeypatch, renderer_name="Default_Scanline_Renderer"
+    )
+    assert scan_backend.get_active_renderer_name() == "Default_Scanline_Renderer"
+    assert scan_backend.is_scanline_renderer() is True
+
+    tex_list = [
+        (0, "diff.dds"),
+        (1, "norm.dds"),
+        (11, "spec.dds"),
+        (12, "gloss.dds"),
+        (3, "mask.dds"),
+    ]
+    mat_scan = materials.build_material(
+        scan_backend,
+        "beech_bark_scan",
+        tex_list,
+        alpha_mode="TRANSPARENT",
+        texture_root=str(tmp_path),
+    )
+    assert mat_scan is not None
+    assert mat_scan.class_name == "Standardmaterial"
+    assert mat_scan.diffuseMap.filename == tex_paths["diff"]
+    assert mat_scan.specularMap.filename == tex_paths["spec"]
+    assert mat_scan.glossinessMap.filename == tex_paths["gloss"]
+    assert mat_scan.opacityMap.filename == tex_paths["diff"]
+    assert mat_scan.opacityMap.monoOutput == 1
+    assert mat_scan.twoSided is True
+    assert mat_scan.bumpMap.class_name == "Normal_Bump"
+    assert mat_scan.bumpMap.normal_map.filename == tex_paths["norm"]
+    assert mat_scan.bumpMapAmount == 100.0
+    assert mat_scan.showInViewport is True
+    assert (mat_scan, True) in scan_rt.show_texture_calls
+
+    # Arnold renderer -> PhysicalMaterial
+    arn_backend, arn_rt = _install_fake_backend(monkeypatch, renderer_name="Arnold")
+    assert arn_backend.get_active_renderer_name() == "Arnold"
+    assert arn_backend.is_scanline_renderer() is False
+
+    mat_arn = materials.build_material(
+        arn_backend,
+        "beech_bark_arn",
+        tex_list,
+        alpha_mode="TRANSPARENT",
+        texture_root=str(tmp_path),
+    )
+    assert mat_arn is not None
+    assert mat_arn.class_name == "PhysicalMaterial"
+    assert (mat_arn, True) in arn_rt.show_texture_calls
+

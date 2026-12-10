@@ -181,10 +181,11 @@ class MaxSceneBackend(ABC):
         smoothing_groups: np.ndarray | None = None,
         apply_explicit_normals: bool = True,
         normals_per_loop: bool = False,
+        import_as_editable_poly: bool = False,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
-        """Create an Editable_Mesh node with 0-based topology, UVs, RGBA vertex colours, SGs, and explicit normals."""
+        """Create an Editable_Mesh (or Editable_Poly) node with topology, UVs, colours, SGs, and explicit normals."""
 
     @abstractmethod
     def extract_mesh_snapshot(
@@ -310,6 +311,28 @@ class MaxSceneBackend(ABC):
         alpha_mode: str = "OPAQUE",
     ) -> Any:
         """Create a 3ds Max PhysicalMaterial preview."""
+
+    @abstractmethod
+    def create_standard_material(
+        self,
+        name: str,
+        base_color_path: str | None = None,
+        normal_path: str | None = None,
+        material_map_path: str | None = None,
+        gloss_path: str | None = None,
+        specular_path: str | None = None,
+        mask_path: str | None = None,
+        alpha_mode: str = "OPAQUE",
+    ) -> Any:
+        """Create a 3ds Max Standard (Legacy) preview material (Scanline)."""
+
+    @abstractmethod
+    def get_active_renderer_name(self) -> str:
+        """Return the active 3ds Max renderer class name (e.g. ``Default_Scanline_Renderer`` or ``Arnold``)."""
+
+    def is_scanline_renderer(self) -> bool:
+        """Return True when the active 3ds Max renderer is a Scanline renderer."""
+        return "scanline" in self.get_active_renderer_name().lower()
 
     @abstractmethod
     def assign_material(self, mesh_node: Any, material: Any) -> None:
@@ -530,6 +553,7 @@ class LiveMaxBackend(MaxSceneBackend):
         smoothing_groups: np.ndarray | None = None,
         apply_explicit_normals: bool = True,
         normals_per_loop: bool = False,
+        import_as_editable_poly: bool = False,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
@@ -620,6 +644,10 @@ class LiveMaxBackend(MaxSceneBackend):
                 nv=nv,
                 normals_per_loop=normals_per_loop,
             )
+
+        if import_as_editable_poly:
+            rt.convertToPoly(node)
+            rt.update(node)
 
         if parent is not None:
             node.parent = parent
@@ -1183,6 +1211,32 @@ class LiveMaxBackend(MaxSceneBackend):
                     out[fi, bi] = self.get_node_transform_mat4(bone)
         return out
 
+    def _make_bitmap(self, path: str | None) -> Any | None:
+        if not path:
+            return None
+        try:
+            return self._rt.BitmapTexture(filename=str(path))
+        except (RuntimeError, OSError, ValueError):
+            return None
+
+    def get_active_renderer_name(self) -> str:
+        rt = self._rt
+        try:
+            renderers = getattr(rt, "renderers", None)
+            cur = None
+            if renderers is not None:
+                cur = getattr(renderers, "current", None)
+                if cur is None:
+                    cur = getattr(renderers, "production", None)
+            if cur is None:
+                return ""
+            try:
+                return str(rt.classOf(cur))
+            except (RuntimeError, AttributeError, ValueError, TypeError):
+                return str(cur)
+        except (RuntimeError, AttributeError, ValueError, TypeError):
+            return ""
+
     def create_pbr_material(
         self,
         name: str,
@@ -1194,29 +1248,21 @@ class LiveMaxBackend(MaxSceneBackend):
         mask_path: str | None = None,
         alpha_mode: str = "OPAQUE",
     ) -> Any:
+        _ = mask_path
         rt = self._rt
         mat = rt.PhysicalMaterial(name=name)
 
-        def _make_bitmap(path: str | None):
-            if not path:
-                return None
-            try:
-                bt = rt.BitmapTexture(filename=str(path))
-                return bt
-            except (RuntimeError, OSError, ValueError):
-                return None
-
-        base_tex = _make_bitmap(base_color_path)
+        base_tex = self._make_bitmap(base_color_path)
         if base_tex is not None:
             mat.base_color_map = base_tex
             if alpha_mode == "TRANSPARENT":
-                alpha_tex = _make_bitmap(base_color_path)
+                alpha_tex = self._make_bitmap(base_color_path)
                 if alpha_tex is not None:
                     alpha_tex.monoOutput = 1  # Alpha channel
                     mat.cutout_map = alpha_tex
 
         if normal_path:
-            n_tex = _make_bitmap(normal_path)
+            n_tex = self._make_bitmap(normal_path)
             if n_tex is not None:
                 nb = rt.Normal_Bump(normal_map=n_tex)
                 mat.bump_map = nb
@@ -1224,23 +1270,86 @@ class LiveMaxBackend(MaxSceneBackend):
 
         if material_map_path:
             # MaterialMap stores metalness in R, roughness in G
-            m_tex = _make_bitmap(material_map_path)
-            r_tex = _make_bitmap(material_map_path)
+            m_tex = self._make_bitmap(material_map_path)
+            r_tex = self._make_bitmap(material_map_path)
             if m_tex is not None:
                 mat.metalness_map = m_tex
             if r_tex is not None:
                 mat.roughness_map = r_tex
         elif gloss_path:
-            g_tex = _make_bitmap(gloss_path)
+            g_tex = self._make_bitmap(gloss_path)
             if g_tex is not None:
                 mat.roughness_map = g_tex
                 mat.roughness_inv = True
 
         if specular_path and hasattr(mat, "refl_color_map"):
-            s_tex = _make_bitmap(specular_path)
+            s_tex = self._make_bitmap(specular_path)
             if s_tex is not None:
                 mat.refl_color_map = s_tex
 
+        try:
+            rt.showTextureMap(mat, True)
+        except (RuntimeError, AttributeError) as exc:
+            _LOG.debug("showTextureMap ignored: %s", exc)
+        return mat
+
+    def create_standard_material(
+        self,
+        name: str,
+        base_color_path: str | None = None,
+        normal_path: str | None = None,
+        material_map_path: str | None = None,
+        gloss_path: str | None = None,
+        specular_path: str | None = None,
+        mask_path: str | None = None,
+        alpha_mode: str = "OPAQUE",
+    ) -> Any:
+        _ = material_map_path, mask_path
+        rt = self._rt
+        std_cls = (
+            getattr(rt, "Standardmaterial", None)
+            or getattr(rt, "StandardMaterial", None)
+            or rt.Standard
+        )
+        mat = std_cls(name=name)
+
+        base_tex = self._make_bitmap(base_color_path)
+        if base_tex is not None:
+            mat.diffuseMap = base_tex
+            mat.diffuseMapEnable = True
+            if alpha_mode == "TRANSPARENT":
+                alpha_tex = self._make_bitmap(base_color_path)
+                if alpha_tex is not None:
+                    alpha_tex.monoOutput = 1  # Alpha channel
+                    alpha_tex.rgbOutput = 0
+                    mat.opacityMap = alpha_tex
+                    mat.opacityMapEnable = True
+                    mat.twoSided = True
+
+        if normal_path:
+            n_tex = self._make_bitmap(normal_path)
+            if n_tex is not None:
+                nb = rt.Normal_Bump(normal_map=n_tex)
+                mat.bumpMap = nb
+                mat.bumpMapEnable = True
+                mat.bumpMapAmount = 100.0
+
+        if specular_path:
+            s_tex = self._make_bitmap(specular_path)
+            if s_tex is not None:
+                mat.specularMap = s_tex
+                mat.specularMapEnable = True
+
+        if gloss_path:
+            g_tex = self._make_bitmap(gloss_path)
+            if g_tex is not None:
+                mat.glossinessMap = g_tex
+                mat.glossinessMapEnable = True
+
+        try:
+            mat.showInViewport = True
+        except (RuntimeError, AttributeError):
+            pass
         try:
             rt.showTextureMap(mat, True)
         except (RuntimeError, AttributeError) as exc:

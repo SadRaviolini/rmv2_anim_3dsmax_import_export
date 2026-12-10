@@ -140,8 +140,9 @@ def build_mesh_node(
     warnings: list[str] | None = None,
     create_smoothing_groups: bool = True,
     import_explicit_normals: bool = True,
+    import_as_editable_poly: bool = False,
 ) -> Any:
-    """Build a 3ds Max Editable_Mesh from decoded RMV2 mesh data."""
+    """Build a 3ds Max Editable_Mesh (or Editable_Poly) from decoded RMV2 mesh data."""
     n = int(mesh_data.vertex_count)
     tris = np.asarray(mesh_data.indices, dtype=np.int64)
     if tris.ndim == 1:
@@ -189,6 +190,7 @@ def build_mesh_node(
         normals=normals,
         smoothing_groups=sg_arr,
         apply_explicit_normals=bool(import_explicit_normals),
+        import_as_editable_poly=bool(import_as_editable_poly),
         world_mat4=world_mat4,
         parent=parent,
     )

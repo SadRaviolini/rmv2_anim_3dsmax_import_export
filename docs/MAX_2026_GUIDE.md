@@ -25,7 +25,8 @@ Total War binary formats store positions and animation translations in **metres*
 
 - Imported `.rigid_model_v2` (and legacy `.animatable_rigid_model` / `.rigid_model` / `.variant_part_mesh` / `.variant_weighted_mesh`) meshes automatically receive both **32-bit 3ds Max smoothing groups** and **explicit vertex normals** (`MeshNormalSpec` baked via `Edit_Normals`).
 - The smoothing-group solver welds coincident vertices across split UV seams and hard edges (independently of scene unit scale), separates hard creases and double-sided cards, assigns multi-bit masks on partial-crease slit islands, and falls back to geometric dihedral angles when a vertex format carries no normals (such as `VF_POSITION16`).
-- Keeping imported meshes as `Editable_Mesh` preserves both smoothing groups and explicit normals verbatim; converting to `Editable_Poly` or resetting normals retains the generated smoothing groups for crisp hard/smooth shading.
+- By default meshes import as `Editable_Mesh` (preserving both smoothing groups and explicit vertex normals verbatim). Enable **Import as Editable Poly** in any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA`) to convert imported meshes cleanly to `Editable_Poly` after baking smoothing groups and explicit normals.
+- When material creation is enabled, imported meshes and shader previews automatically create **Standard (Legacy)** (`Standardmaterial`) materials when the active 3ds Max renderer is **Scanline**, or `PhysicalMaterial` for Arnold and other renderers.
 
 ---
 
@@ -88,5 +89,5 @@ All 14 MacroScripts carry hover tooltips and are exposed under **Customize -> Cu
 
 1. **Import / Export**: Live **Scene Units** readout, launch buttons for modern RMV2/Anim and Pre-Rome 2 formats, batch export, and operation log.
 2. **Model & LODs**: Select **Container Format** (`RMV2`, `ARM`, `RIGID`, `VMPF`, `VWM`) and format version; capability-driven fields adapt automatically (Root Material Names for VMPF v3, Root Shader Parameters for VMPF/VWM, Skeleton Name, Attachment Points, and interactive LOD table).
-3. **Mesh & Textures**: Capability-driven mesh metadata (`vertex_format`, `material_id`, `alpha_mode`, `render_flag`, `shader_name`, `texture_directory`, `filters`, `matrix_index`, VMPF part material names, ARM v4+ / VWM attachment shader parameters), **Copy Settings to Selected**, texture slots editor, and `PhysicalMaterial` viewport preview builder.
+3. **Mesh & Textures**: Capability-driven mesh metadata (`vertex_format`, `material_id`, `alpha_mode`, `render_flag`, `shader_name`, `texture_directory`, `filters`, `matrix_index`, VMPF part material names, ARM v4+ / VWM attachment shader parameters), **Copy Settings to Selected**, texture slots editor, and viewport preview material builder (`Standard (Legacy)` when Scanline is active, `PhysicalMaterial` on Arnold/other renderers).
 4. **Skeleton & Settings**: Edit `.anim` skeleton metadata (`anim_version` `v0–v8`, `header_type`, `anim_fps`, `flags`, preserved `events` summary), configure persisted **Auto-convert Units**, **Texture Root Directory**, and **Default Scale** via `QSettings`, and verify runtime dependencies.

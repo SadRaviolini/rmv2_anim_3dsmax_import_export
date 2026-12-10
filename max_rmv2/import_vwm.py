@@ -80,6 +80,7 @@ def _import_skinned_part(
     skel_root: Any,
     frames: dict[int, np.ndarray],
     warnings: list[str],
+    import_as_editable_poly: bool = False,
 ) -> tuple[Any, int, int]:
     n = int(part.vertex_count)
     pos_g, norm_g, placed = vwmf.skin(part, frames)
@@ -116,6 +117,7 @@ def _import_skinned_part(
         uv1=None,
         colours=colours,
         normals=normals,
+        import_as_editable_poly=import_as_editable_poly,
         world_mat4=np.eye(4, dtype=np.float64),
         parent=lod_node,
     )
@@ -244,6 +246,7 @@ def import_file(
         total_verts = 0
         total_tris = 0
         hide_variants = bool(opts.get("hide_variants", True))
+        import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
 
         for level, vwm in loaded_lods:
             lod_name = f"{stem}_lod{level}"
@@ -269,6 +272,7 @@ def import_file(
                     skel_root=skel_root,
                     frames=frames,
                     warnings=warnings,
+                    import_as_editable_poly=import_as_editable_poly,
                 )
                 part_nodes.append(node)
                 total_meshes += 1

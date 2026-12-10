@@ -298,6 +298,8 @@ def compute_smoothing_groups(
                 for nxt in smooth_adj[cur]:
                     if nxt in group or nxt not in comp_set:
                         continue
+                    if int(sg[cur]) & int(sg[nxt]):
+                        continue
                     conflict = any(
                         (h in group) or ((int(sg[h]) & bit) != 0)
                         for h in edge_hard_adj[nxt]

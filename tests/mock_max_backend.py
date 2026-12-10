@@ -40,6 +40,7 @@ class MockNode:
     smoothing_groups: np.ndarray | None = None
     explicit_normals_applied: bool = False
     normals_per_loop: bool = False
+    mesh_type: str = "EDITABLE_MESH"
 
     # Rope data
     rope_positions: np.ndarray = field(
@@ -59,6 +60,7 @@ class MockMaxBackend(MaxSceneBackend):
         self,
         system_unit_type: str = "meters",
         system_unit_scale: float = 1.0,
+        renderer_name: str = "Arnold",
     ) -> None:
         self._next_handle = 1
         self._nodes: list[MockNode] = []
@@ -71,6 +73,10 @@ class MockMaxBackend(MaxSceneBackend):
         self.redraw_count: int = 0
         self.system_unit_type: str = str(system_unit_type)
         self.system_unit_scale: float = float(system_unit_scale)
+        self.renderer_name: str = str(renderer_name)
+
+    def get_active_renderer_name(self) -> str:
+        return self.renderer_name
 
     def get_system_unit_info(self) -> tuple[str, float]:
         return self.system_unit_type, float(self.system_unit_scale)
@@ -271,6 +277,7 @@ class MockMaxBackend(MaxSceneBackend):
         smoothing_groups: np.ndarray | None = None,
         apply_explicit_normals: bool = True,
         normals_per_loop: bool = False,
+        import_as_editable_poly: bool = False,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
@@ -332,6 +339,7 @@ class MockMaxBackend(MaxSceneBackend):
             smoothing_groups=sg_arr,
             explicit_normals_applied=explicit_applied,
             normals_per_loop=is_per_loop,
+            mesh_type="EDITABLE_POLY" if import_as_editable_poly else "EDITABLE_MESH",
         )
         self._attach_node(node, parent, world_mat4)
         return node
@@ -666,6 +674,32 @@ class MockMaxBackend(MaxSceneBackend):
         alpha_mode: str = "OPAQUE",
     ) -> Any:
         mat = {
+            "material_type": "PHYSICAL",
+            "name": name,
+            "base_color_path": base_color_path,
+            "normal_path": normal_path,
+            "material_map_path": material_map_path,
+            "gloss_path": gloss_path,
+            "specular_path": specular_path,
+            "mask_path": mask_path,
+            "alpha_mode": alpha_mode,
+        }
+        self.created_materials.append(mat)
+        return mat
+
+    def create_standard_material(
+        self,
+        name: str,
+        base_color_path: str | None = None,
+        normal_path: str | None = None,
+        material_map_path: str | None = None,
+        gloss_path: str | None = None,
+        specular_path: str | None = None,
+        mask_path: str | None = None,
+        alpha_mode: str = "OPAQUE",
+    ) -> Any:
+        mat = {
+            "material_type": "STANDARD",
             "name": name,
             "base_color_path": base_color_path,
             "normal_path": normal_path,

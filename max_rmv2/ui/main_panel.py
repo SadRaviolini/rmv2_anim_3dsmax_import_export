@@ -665,7 +665,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         _set_tip(self.btn_tex_defaults, "Populate standard placeholder texture slots for this container.")
         _set_tip(
             self.btn_tex_preview,
-            "Build/update the 3ds Max PhysicalMaterial viewport preview using Texture Root Dir.",
+            "Build/update the 3ds Max viewport preview material (Standard (Legacy) for Scanline, "
+            "or PhysicalMaterial for Arnold/other renderers) using Texture Root Dir.",
         )
         self.btn_tex_add.clicked.connect(self._on_add_texture_slot)
         self.btn_tex_remove.clicked.connect(self._on_remove_texture_slot)

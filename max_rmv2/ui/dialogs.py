@@ -161,6 +161,21 @@ def _add_unit_scale_widgets(
     return unit_summary_label, auto_unit_check, scale_spin
 
 
+def _material_checkbox_label(
+    backend: MaxSceneBackend | None,
+    suffix: str = "viewport previews",
+) -> str:
+    is_scanline = False
+    if backend is not None:
+        try:
+            is_scanline = bool(backend.is_scanline_renderer())
+        except (RuntimeError, AttributeError, ValueError, TypeError) as exc:
+            _LOG.debug("Failed to inspect active renderer (%s)", exc)
+    if is_scanline:
+        return f"Create Standard (Legacy) {suffix} (Scanline)"
+    return f"Create PhysicalMaterial {suffix}"
+
+
 class _BaseIoDialog(QtWidgets.QDialog):
     """Shared base dialog providing filepath access, OK/Cancel buttons, and tooltips."""
 
@@ -262,7 +277,7 @@ class ImportRmv2Dialog(_BaseIoDialog):
         form.addRow("", self.attach_skeleton_check)
 
         self.build_materials_check = QtWidgets.QCheckBox(
-            "Create PhysicalMaterial viewport previews", self
+            _material_checkbox_label(backend, "viewport previews"), self
         )
         self.build_materials_check.setChecked(True)
         _set_tip(self.build_materials_check, metadata.FIELD_TOOLTIPS["build_materials"])
@@ -304,6 +319,16 @@ class ImportRmv2Dialog(_BaseIoDialog):
         )
         form.addRow("", self.import_explicit_normals_check)
 
+        self.import_as_editable_poly_check = QtWidgets.QCheckBox(
+            "Import as Editable Poly (instead of Editable Mesh)", self
+        )
+        self.import_as_editable_poly_check.setChecked(False)
+        _set_tip(
+            self.import_as_editable_poly_check,
+            metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
+        )
+        form.addRow("", self.import_as_editable_poly_check)
+
         layout.addLayout(form)
         self._add_ok_cancel(layout, "Missing File", "Select a .rigid_model_v2 file to import.")
 
@@ -321,6 +346,9 @@ class ImportRmv2Dialog(_BaseIoDialog):
             ),
             "import_explicit_normals": bool(
                 self.import_explicit_normals_check.isChecked()
+            ),
+            "import_as_editable_poly": bool(
+                self.import_as_editable_poly_check.isChecked()
             ),
         }
 
@@ -692,7 +720,7 @@ class ImportArmDialog(_BaseIoDialog):
         form.addRow("", self.attach_skeleton_check)
 
         self.build_materials_check = QtWidgets.QCheckBox(
-            "Create PhysicalMaterial viewport previews", self
+            _material_checkbox_label(backend, "viewport previews"), self
         )
         self.build_materials_check.setChecked(True)
         _set_tip(self.build_materials_check, metadata.FIELD_TOOLTIPS["build_materials"])
@@ -707,6 +735,16 @@ class ImportArmDialog(_BaseIoDialog):
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
 
+        self.import_as_editable_poly_check = QtWidgets.QCheckBox(
+            "Import as Editable Poly (instead of Editable Mesh)", self
+        )
+        self.import_as_editable_poly_check.setChecked(False)
+        _set_tip(
+            self.import_as_editable_poly_check,
+            metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
+        )
+        form.addRow("", self.import_as_editable_poly_check)
+
         layout.addLayout(form)
         self._add_ok_cancel(
             layout, "Missing File", "Select an .animatable_rigid_model or .rigid_model file."
@@ -719,6 +757,9 @@ class ImportArmDialog(_BaseIoDialog):
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "import_as_editable_poly": bool(
+                self.import_as_editable_poly_check.isChecked()
+            ),
         }
 
 
@@ -851,6 +892,16 @@ class ImportVmpfDialog(_BaseIoDialog):
         _set_tip(self.attach_skeleton_check, metadata.FIELD_TOOLTIPS["attach_skeleton"])
         form.addRow("", self.attach_skeleton_check)
 
+        self.import_as_editable_poly_check = QtWidgets.QCheckBox(
+            "Import as Editable Poly (instead of Editable Mesh)", self
+        )
+        self.import_as_editable_poly_check.setChecked(False)
+        _set_tip(
+            self.import_as_editable_poly_check,
+            metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
+        )
+        form.addRow("", self.import_as_editable_poly_check)
+
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
             self,
@@ -868,6 +919,9 @@ class ImportVmpfDialog(_BaseIoDialog):
         return {
             "skeleton_path": self.skeleton_path_edit.text().strip(),
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
+            "import_as_editable_poly": bool(
+                self.import_as_editable_poly_check.isChecked()
+            ),
             "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
             "global_scale": float(self.scale_spin.value()),
         }
@@ -1032,7 +1086,7 @@ class ImportVwmDialog(_BaseIoDialog):
         form.addRow("", self.hide_variants_check)
 
         self.build_materials_check = QtWidgets.QCheckBox(
-            "Create PhysicalMaterial previews for rigid ARM attachments", self
+            _material_checkbox_label(backend, "previews for rigid ARM attachments"), self
         )
         self.build_materials_check.setChecked(True)
         _set_tip(self.build_materials_check, metadata.FIELD_TOOLTIPS["build_materials"])
@@ -1046,6 +1100,16 @@ class ImportVwmDialog(_BaseIoDialog):
             edit_tip=metadata.FIELD_TOOLTIPS["texture_root"],
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
+
+        self.import_as_editable_poly_check = QtWidgets.QCheckBox(
+            "Import as Editable Poly (instead of Editable Mesh)", self
+        )
+        self.import_as_editable_poly_check.setChecked(False)
+        _set_tip(
+            self.import_as_editable_poly_check,
+            metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
+        )
+        form.addRow("", self.import_as_editable_poly_check)
 
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
@@ -1067,6 +1131,9 @@ class ImportVwmDialog(_BaseIoDialog):
             "hide_variants": bool(self.hide_variants_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "import_as_editable_poly": bool(
+                self.import_as_editable_poly_check.isChecked()
+            ),
             "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
             "global_scale": float(self.scale_spin.value()),
         }
@@ -1176,7 +1243,7 @@ class ImportRmaDialog(_BaseIoDialog):
         form.addRow("", self.import_skeleton_check)
 
         self.build_materials_check = QtWidgets.QCheckBox(
-            "Create PhysicalMaterial viewport previews", self
+            _material_checkbox_label(backend, "viewport previews"), self
         )
         self.build_materials_check.setChecked(True)
         _set_tip(self.build_materials_check, metadata.FIELD_TOOLTIPS["build_materials"])
@@ -1190,6 +1257,16 @@ class ImportRmaDialog(_BaseIoDialog):
             edit_tip=metadata.FIELD_TOOLTIPS["texture_root"],
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
+
+        self.import_as_editable_poly_check = QtWidgets.QCheckBox(
+            "Import as Editable Poly (instead of Editable Mesh)", self
+        )
+        self.import_as_editable_poly_check.setChecked(False)
+        _set_tip(
+            self.import_as_editable_poly_check,
+            metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
+        )
+        form.addRow("", self.import_as_editable_poly_check)
 
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
@@ -1209,6 +1286,9 @@ class ImportRmaDialog(_BaseIoDialog):
             "import_skeleton": bool(self.import_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "import_as_editable_poly": bool(
+                self.import_as_editable_poly_check.isChecked()
+            ),
             "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
             "global_scale": float(self.scale_spin.value()),
         }
