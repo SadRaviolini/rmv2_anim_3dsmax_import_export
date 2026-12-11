@@ -77,3 +77,45 @@ def build_material(
         mask_path=mask_path,
         alpha_mode=alpha_mode,
     )
+
+
+def build_multi_sub_material(
+    backend: MaxSceneBackend,
+    name: str,
+    sub_specs: list[tuple[int, str, list[tuple[int, str]], str]],
+    texture_root: str = "",
+    prefer_standard_for_scanline: bool = True,
+) -> Any:
+    """Create a Multi/Sub-Object material (or single material if only one slot exists)."""
+    if not sub_specs:
+        return build_material(
+            backend=backend,
+            name=name,
+            textures=[],
+            alpha_mode="OPAQUE",
+            texture_root=texture_root,
+            prefer_standard_for_scanline=prefer_standard_for_scanline,
+        )
+    sub_mats: list[Any] = []
+    sub_names: list[str] = []
+    mat_ids: list[int] = []
+    for mat_id, sub_name, textures, alpha_mode in sub_specs:
+        mat = build_material(
+            backend=backend,
+            name=sub_name,
+            textures=textures,
+            alpha_mode=alpha_mode,
+            texture_root=texture_root,
+            prefer_standard_for_scanline=prefer_standard_for_scanline,
+        )
+        sub_mats.append(mat)
+        sub_names.append(sub_name)
+        mat_ids.append(int(mat_id))
+    if len(sub_mats) == 1:
+        return sub_mats[0]
+    return backend.create_multi_sub_material(
+        name=name,
+        sub_materials=sub_mats,
+        sub_names=sub_names,
+        material_ids=mat_ids,
+    )

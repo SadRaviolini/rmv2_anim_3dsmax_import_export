@@ -53,7 +53,7 @@ def new_lod(
         lod_values_set=bool(lod_values_set),
     )
     metadata.write_lod_settings(backend, node, settings)
-    backend.ensure_layer(name, visible=True)
+    backend.ensure_layer(name, visible=True, parent_layer=backend.get_node_name(root))
     backend.add_node_to_layer(name, node)
     return node
 
@@ -184,6 +184,20 @@ def show_only_most_detailed_lod(backend: MaxSceneBackend, lod_pairs: list[tuple[
         backend.set_node_hidden(lod_node, hidden)
         backend.set_layer_visible(backend.get_node_name(lod_node), not hidden)
         for mesh in mesh_nodes_in_lod(backend, lod_node):
+            backend.set_node_hidden(mesh, hidden)
+
+
+def show_only_most_detailed_lod_nodes(
+    backend: MaxSceneBackend,
+    lod_mesh_groups: list[tuple[int, list[Any]]],
+) -> None:
+    """Hide all nodes in coarser LODs without altering any scene layer visibility."""
+    if len(lod_mesh_groups) < 2:
+        return
+    finest = min(level for level, _ in lod_mesh_groups)
+    for level, nodes in lod_mesh_groups:
+        hidden = level != finest
+        for mesh in nodes:
             backend.set_node_hidden(mesh, hidden)
 
 

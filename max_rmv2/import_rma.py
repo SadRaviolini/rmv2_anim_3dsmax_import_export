@@ -75,5 +75,6 @@ def import_file(
         "bones": int(anim_stats.get("bones", 0)),
         "frames": int(anim_stats.get("frames", 0)),
         "version": int(arm.version),
+        "nodes": list(arm_stats.get("nodes", [])),
     }
     return root, stats, warnings

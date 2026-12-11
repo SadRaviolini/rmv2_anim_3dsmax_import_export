@@ -41,6 +41,7 @@ class MockNode:
     explicit_normals_applied: bool = False
     normals_per_loop: bool = False
     mesh_type: str = "EDITABLE_MESH"
+    face_mat_ids: np.ndarray | None = None
 
     # Rope data
     rope_positions: np.ndarray = field(
@@ -65,7 +66,10 @@ class MockMaxBackend(MaxSceneBackend):
         self._next_handle = 1
         self._nodes: list[MockNode] = []
         self._selection: list[MockNode] = []
-        self.layers: dict[str, dict[str, Any]] = {}
+        self.active_layer_name: str = "0"
+        self.layers: dict[str, dict[str, Any]] = {
+            "0": {"name": "0", "visible": True, "parent": None, "nodes": []}
+        }
         self.created_materials: list[dict[str, Any]] = []
         self.frame_rate: float = 20.0
         self.anim_range: tuple[int, int] = (0, 100)
@@ -93,6 +97,8 @@ class MockMaxBackend(MaxSceneBackend):
         world_mat4: np.ndarray | None,
     ) -> None:
         self._nodes.append(node)
+        if self.active_layer_name:
+            self.add_node_to_layer(self.active_layer_name, node)
         if parent is not None:
             node.parent = parent
             parent.children.append(node)
@@ -199,14 +205,35 @@ class MockMaxBackend(MaxSceneBackend):
 
     # --- Scene layers -------------------------------------------------------
 
-    def ensure_layer(self, name: str, visible: bool = True) -> Any:
+    def ensure_layer(
+        self,
+        name: str,
+        visible: bool = True,
+        parent_layer: str | None = None,
+    ) -> Any:
+        parent_name = str(parent_layer).strip() if parent_layer else None
+        if parent_name == name:
+            parent_name = None
+        if parent_name and parent_name not in self.layers:
+            self.ensure_layer(parent_name, visible=True)
         layer = self.layers.get(name)
         if layer is None:
-            layer = {"name": name, "visible": bool(visible), "nodes": []}
+            layer = {"name": name, "visible": bool(visible), "parent": parent_name, "nodes": []}
             self.layers[name] = layer
         else:
             layer["visible"] = bool(visible)
+            if parent_name is not None:
+                layer["parent"] = parent_name
         return layer
+
+    def get_active_layer_name(self) -> str:
+        return self.active_layer_name
+
+    def set_active_layer(self, name: str) -> None:
+        layer_name = str(name)
+        if layer_name and layer_name not in self.layers:
+            self.ensure_layer(layer_name, visible=True)
+        self.active_layer_name = layer_name
 
     def add_node_to_layer(self, layer_name: str, node: Any) -> None:
         layer = self.layers.get(layer_name)
@@ -278,6 +305,7 @@ class MockMaxBackend(MaxSceneBackend):
         apply_explicit_normals: bool = True,
         normals_per_loop: bool = False,
         import_as_editable_poly: bool = False,
+        face_mat_ids: np.ndarray | None = None,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
@@ -297,6 +325,13 @@ class MockMaxBackend(MaxSceneBackend):
                 normals,
                 normals_per_loop=normals_per_loop,
             )
+
+        if nf == 0:
+            mat_id_arr = np.zeros((0,), dtype=np.int32)
+        elif face_mat_ids is not None and len(face_mat_ids) == nf:
+            mat_id_arr = np.asarray(face_mat_ids, dtype=np.int32).reshape(-1).copy()
+        else:
+            mat_id_arr = np.ones((nf,), dtype=np.int32)
 
         stored_nrm: np.ndarray | None = None
         explicit_applied = False
@@ -340,6 +375,7 @@ class MockMaxBackend(MaxSceneBackend):
             explicit_normals_applied=explicit_applied,
             normals_per_loop=is_per_loop,
             mesh_type="EDITABLE_POLY" if import_as_editable_poly else "EDITABLE_MESH",
+            face_mat_ids=mat_id_arr,
         )
         self._attach_node(node, parent, world_mat4)
         return node
@@ -708,6 +744,33 @@ class MockMaxBackend(MaxSceneBackend):
             "specular_path": specular_path,
             "mask_path": mask_path,
             "alpha_mode": alpha_mode,
+        }
+        self.created_materials.append(mat)
+        return mat
+
+    def create_multi_sub_material(
+        self,
+        name: str,
+        sub_materials: list[Any],
+        sub_names: list[str] | None = None,
+        material_ids: list[int] | None = None,
+    ) -> Any:
+        n = len(sub_materials)
+        resolved_names = [
+            str(sub_names[i]) if sub_names and i < len(sub_names) else f"SubMat_{i + 1}"
+            for i in range(n)
+        ]
+        resolved_ids = [
+            int(material_ids[i]) if material_ids and i < len(material_ids) else (i + 1)
+            for i in range(n)
+        ]
+        mat = {
+            "material_type": "MULTI_SUB",
+            "name": name,
+            "numsubs": n,
+            "sub_materials": list(sub_materials),
+            "sub_names": resolved_names,
+            "material_ids": resolved_ids,
         }
         self.created_materials.append(mat)
         return mat

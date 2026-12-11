@@ -138,6 +138,16 @@ FIELD_TOOLTIPS: dict[str, str] = {
         "Convert imported meshes from Editable Mesh to Editable Poly after applying "
         "smoothing groups and explicit vertex normals."
     ),
+    "create_helpers": (
+        "Create Root and LOD Dummy helper objects and per-LOD layers. Disable to import "
+        "only meshes/polys directly onto the active layer (or into separate per-file layers "
+        "when importing multiple RMV2 files)."
+    ),
+    "combine_lod_subobjects": (
+        "When Helper hierarchy creation is disabled, combine all subobjects of each LOD into "
+        "one Editable Mesh / Editable Poly named '<filename>_lod01', '<filename>_lod02', ... "
+        "with unique Material IDs per element and a Multi/Sub-Object material."
+    ),
     "high_precision": "Encode UV coordinates and weighted normals at higher float precision on export (RMV2 v6+).",
     "auto_lods": "Automatically decimate LOD0 into coarse LOD levels during export using the Model Root's LOD rules.",
     "auto_lod_count": "Number of LOD levels to generate when Auto-Generate LODs is enabled.",

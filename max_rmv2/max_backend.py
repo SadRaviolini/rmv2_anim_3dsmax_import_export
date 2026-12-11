@@ -123,8 +123,17 @@ class MaxSceneBackend(ABC):
     # --- Scene layers -------------------------------------------------------
 
     @abstractmethod
-    def ensure_layer(self, name: str, visible: bool = True) -> Any:
-        """Get or create a layer by name."""
+    def ensure_layer(
+        self,
+        name: str,
+        visible: bool = True,
+        parent_layer: str | None = None,
+    ) -> Any:
+        """Get or create a layer by name, optionally nested under `parent_layer`."""
+
+    @abstractmethod
+    def get_active_layer_name(self) -> str:
+        """Return the name of the currently active 3ds Max layer (empty if unavailable)."""
 
     @abstractmethod
     def add_node_to_layer(self, layer_name: str, node: Any) -> None:
@@ -182,10 +191,11 @@ class MaxSceneBackend(ABC):
         apply_explicit_normals: bool = True,
         normals_per_loop: bool = False,
         import_as_editable_poly: bool = False,
+        face_mat_ids: np.ndarray | None = None,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
-        """Create an Editable_Mesh (or Editable_Poly) node with topology, UVs, colours, SGs, and explicit normals."""
+        """Create an Editable_Mesh (or Editable_Poly) node with topology, UVs, colours, SGs, Material IDs, and explicit normals."""
 
     @abstractmethod
     def extract_mesh_snapshot(
@@ -327,6 +337,16 @@ class MaxSceneBackend(ABC):
         """Create a 3ds Max Standard (Legacy) preview material (Scanline)."""
 
     @abstractmethod
+    def create_multi_sub_material(
+        self,
+        name: str,
+        sub_materials: list[Any],
+        sub_names: list[str] | None = None,
+        material_ids: list[int] | None = None,
+    ) -> Any:
+        """Create a 3ds Max Multi/Sub-Object (Multimaterial) container."""
+
+    @abstractmethod
     def get_active_renderer_name(self) -> str:
         """Return the active 3ds Max renderer class name (e.g. ``Default_Scanline_Renderer`` or ``Arnold``)."""
 
@@ -466,14 +486,41 @@ class LiveMaxBackend(MaxSceneBackend):
     def set_app_data(self, node: Any, slot: int, value: str) -> None:
         self._rt.setAppData(node, _APPDATA_BASE_ID + int(slot), str(value))
 
-    def ensure_layer(self, name: str, visible: bool = True) -> Any:
+    def ensure_layer(
+        self,
+        name: str,
+        visible: bool = True,
+        parent_layer: str | None = None,
+    ) -> Any:
         lm = self._rt.LayerManager
         layer = lm.getLayerFromName(name)
         if layer is None:
             layer = lm.newLayerFromName(name)
         if layer is not None:
             layer.on = bool(visible)
+            if parent_layer and str(parent_layer).strip() and str(parent_layer).strip() != name:
+                p_name = str(parent_layer).strip()
+                p_layer = lm.getLayerFromName(p_name)
+                if p_layer is None:
+                    p_layer = lm.newLayerFromName(p_name)
+                if p_layer is not None:
+                    try:
+                        layer.setParent(p_layer)
+                    except (RuntimeError, AttributeError):
+                        pass
         return layer
+
+    def get_active_layer_name(self) -> str:
+        try:
+            lm = getattr(self._rt, "LayerManager", None)
+            if lm is None:
+                return ""
+            cur = getattr(lm, "current", None)
+            if cur is None:
+                return ""
+            return str(getattr(cur, "name", "") or "")
+        except (RuntimeError, AttributeError, ValueError, TypeError):
+            return ""
 
     def add_node_to_layer(self, layer_name: str, node: Any) -> None:
         layer = self.ensure_layer(layer_name)
@@ -554,6 +601,7 @@ class LiveMaxBackend(MaxSceneBackend):
         apply_explicit_normals: bool = True,
         normals_per_loop: bool = False,
         import_as_editable_poly: bool = False,
+        face_mat_ids: np.ndarray | None = None,
         world_mat4: np.ndarray | None = None,
         parent: Any | None = None,
     ) -> Any:
@@ -619,7 +667,7 @@ class LiveMaxBackend(MaxSceneBackend):
                     rt.Point3(int(f[0]) + 1, int(f[1]) + 1, int(f[2]) + 1),
                 )
 
-        # Apply computed 32-bit 3ds Max smoothing groups before baking explicit normals
+        # Apply computed 32-bit 3ds Max smoothing groups and Material IDs before baking explicit normals
         if nf > 0:
             if smoothing_groups is not None and len(smoothing_groups) == nf:
                 sg_arr = np.asarray(smoothing_groups, dtype=np.uint32).reshape(-1)
@@ -634,6 +682,11 @@ class LiveMaxBackend(MaxSceneBackend):
             to_int32 = smoothing.sg_uint32_to_max_int32
             for fi in range(nf):
                 set_sg(node, fi + 1, to_int32(int(sg_arr[fi])))
+            if face_mat_ids is not None and len(face_mat_ids) == nf:
+                mat_id_arr = np.asarray(face_mat_ids, dtype=np.int32).reshape(-1)
+                set_mat_id = rt.setFaceMatID
+                for fi in range(nf):
+                    set_mat_id(node, fi + 1, max(1, int(mat_id_arr[fi])))
         rt.update(node)
 
         if apply_explicit_normals and normals is not None and nf > 0:
@@ -1354,6 +1407,44 @@ class LiveMaxBackend(MaxSceneBackend):
             rt.showTextureMap(mat, True)
         except (RuntimeError, AttributeError) as exc:
             _LOG.debug("showTextureMap ignored: %s", exc)
+        return mat
+
+    def create_multi_sub_material(
+        self,
+        name: str,
+        sub_materials: list[Any],
+        sub_names: list[str] | None = None,
+        material_ids: list[int] | None = None,
+    ) -> Any:
+        rt = self._rt
+        n = max(1, len(sub_materials))
+        multi_cls = (
+            getattr(rt, "Multimaterial", None)
+            or getattr(rt, "MultiMaterial", None)
+        )
+        if multi_cls is None:
+            raise RuntimeError("Multimaterial class is unavailable in MAXScript runtime")
+        mat = multi_cls(numsubs=n, name=name)
+        mat.numsubs = n
+        for i, sub_mat in enumerate(sub_materials):
+            mat.materialList[i] = sub_mat
+            if sub_names is not None and i < len(sub_names):
+                mat.names[i] = str(sub_names[i])
+            mid = (
+                int(material_ids[i])
+                if (material_ids is not None and i < len(material_ids))
+                else (i + 1)
+            )
+            mat.materialIDList[i] = mid
+            if hasattr(mat, "mapEnabled"):
+                try:
+                    mat.mapEnabled[i] = True
+                except (RuntimeError, AttributeError, IndexError, TypeError):
+                    pass
+        try:
+            rt.showTextureMap(mat, True)
+        except (RuntimeError, AttributeError) as exc:
+            _LOG.debug("showTextureMap ignored on Multimaterial: %s", exc)
         return mat
 
     def assign_material(self, mesh_node: Any, material: Any) -> None:

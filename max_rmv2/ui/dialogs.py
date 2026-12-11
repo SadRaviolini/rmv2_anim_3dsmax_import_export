@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
+from collections.abc import Callable
 from typing import Any
 
 from PySide6 import QtCore, QtWidgets
@@ -12,6 +14,42 @@ from .. import math3d, metadata
 from ..max_backend import MaxSceneBackend
 
 _LOG = logging.getLogger(__name__)
+
+
+def parse_multi_paths(text: str) -> list[str]:
+    """Parse one or more `;`-separated file paths from a line edit."""
+    out: list[str] = []
+    for chunk in str(text or "").split(";"):
+        cleaned = chunk.strip().strip('"').strip("'")
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _qs_bool(qs: QtCore.QSettings, key: str, default: bool) -> bool:
+    if not qs.contains(key):
+        return bool(default)
+    raw = qs.value(key, default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(raw)
+
+
+def _qs_float(qs: QtCore.QSettings, key: str, default: float) -> float:
+    if not qs.contains(key):
+        return float(default)
+    try:
+        return float(qs.value(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _qs_str(qs: QtCore.QSettings, key: str, default: str) -> str:
+    if not qs.contains(key):
+        return str(default)
+    return str(qs.value(key, default) or "")
 
 
 def check_runtime_dependencies() -> tuple[bool, list[str]]:
@@ -86,6 +124,9 @@ def _make_path_row(
     initial: str = "",
     edit_tip: str = "",
     browse_tip: str = "",
+    multi: bool = False,
+    get_start_dir: Callable[[], str] | None = None,
+    on_picked: Callable[[str], None] | None = None,
 ) -> tuple[QtWidgets.QHBoxLayout, QtWidgets.QLineEdit, QtWidgets.QPushButton]:
     row = QtWidgets.QHBoxLayout()
     edit = QtWidgets.QLineEdit(initial, parent)
@@ -93,21 +134,49 @@ def _make_path_row(
     _set_tip(edit, edit_tip)
     _set_tip(btn, browse_tip or "Browse for a file or folder on disk.")
 
+    def _seed_path() -> str:
+        raw = edit.text().strip()
+        if raw:
+            if multi:
+                parsed = parse_multi_paths(raw)
+                return parsed[0] if parsed else ""
+            return raw
+        return get_start_dir() if get_start_dir is not None else ""
+
     def _browse() -> None:
+        seed = _seed_path()
         if directory:
             chosen = QtWidgets.QFileDialog.getExistingDirectory(
-                parent, "Select Directory", edit.text() or ""
+                parent, "Select Directory", seed
             )
+            if chosen:
+                edit.setText(chosen)
+                if on_picked is not None:
+                    on_picked(chosen)
+        elif multi:
+            chosen_list, _ = QtWidgets.QFileDialog.getOpenFileNames(
+                parent, "Open File(s)", seed, filter_str
+            )
+            if chosen_list:
+                edit.setText("; ".join(chosen_list))
+                if on_picked is not None:
+                    on_picked(chosen_list[0])
         elif save:
             chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
-                parent, "Save File", edit.text() or "", filter_str
+                parent, "Save File", seed, filter_str
             )
+            if chosen:
+                edit.setText(chosen)
+                if on_picked is not None:
+                    on_picked(chosen)
         else:
             chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
-                parent, "Open File", edit.text() or "", filter_str
+                parent, "Open File", seed, filter_str
             )
-        if chosen:
-            edit.setText(chosen)
+            if chosen:
+                edit.setText(chosen)
+                if on_picked is not None:
+                    on_picked(chosen)
 
     btn.clicked.connect(_browse)
     row.addWidget(edit, 1)
@@ -177,10 +246,63 @@ def _material_checkbox_label(
 
 
 class _BaseIoDialog(QtWidgets.QDialog):
-    """Shared base dialog providing filepath access, OK/Cancel buttons, and tooltips."""
+    """Shared base dialog providing filepath access, OK/Cancel buttons, QSettings persistence, and tooltips."""
 
     path_edit: QtWidgets.QLineEdit
     button_box: QtWidgets.QDialogButtonBox
+    _settings_group: str = ""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        qsettings: QtCore.QSettings | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._qsettings = qsettings
+        self._last_dir: str = ""
+
+    def _settings_key(self, name: str) -> str:
+        return f"{self._settings_group}/{name}"
+
+    def _get_last_dir(self) -> str:
+        if self._last_dir:
+            return self._last_dir
+        if self._qsettings is not None and self._settings_group:
+            return _qs_str(self._qsettings, self._settings_key("last_dir"), "")
+        return ""
+
+    def _record_picked_path(self, path: str) -> None:
+        cleaned = str(path or "").strip()
+        if cleaned:
+            self._last_dir = cleaned if os.path.isdir(cleaned) else os.path.dirname(cleaned)
+
+    def _restore_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        last_dir = _qs_str(qs, self._settings_key("last_dir"), "")
+        if last_dir:
+            self._last_dir = last_dir
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        paths = self.filepaths()
+        if paths:
+            self._record_picked_path(paths[0])
+        if self._last_dir:
+            qs.setValue(self._settings_key("last_dir"), self._last_dir)
+        qs.sync()
+
+    def done(self, result: int) -> None:
+        self._save_dialog_settings()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._save_dialog_settings()
+        super().closeEvent(event)
 
     def _add_ok_cancel(
         self,
@@ -199,7 +321,7 @@ class _BaseIoDialog(QtWidgets.QDialog):
         _set_tip(cancel_btn, "Cancel without modifying the scene or disk.")
 
         def _on_accept() -> None:
-            if not self.filepath():
+            if not self.filepaths():
                 QtWidgets.QMessageBox.warning(self, missing_title, missing_msg)
                 return
             if self._validate_extra():
@@ -216,6 +338,10 @@ class _BaseIoDialog(QtWidgets.QDialog):
     def filepath(self) -> str:
         return self.path_edit.text().strip()
 
+    def filepaths(self) -> list[str]:
+        p = self.filepath()
+        return [p] if p else []
+
 
 # ---------------------------------------------------------------------------
 # RMV2 & Anim Dialogs
@@ -225,31 +351,42 @@ class _BaseIoDialog(QtWidgets.QDialog):
 class ImportRmv2Dialog(_BaseIoDialog):
     """Options dialog for importing `.rigid_model_v2` (v1-v3, v5-v8) files."""
 
+    _settings_group = "dialogs/ImportRmv2"
+
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         default_texture_root: str = "",
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Import Total War Model (.rigid_model_v2)")
         self.setMinimumWidth(480)
 
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
+        path_tip = (
+            "Path to one or multiple ';'-separated .rigid_model_v2 (v1-v3 or v5-v8) "
+            "files to import. Multi-file imports place each model onto its own layer."
+        )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
             "Total War Model (*.rigid_model_v2);;All Files (*)",
             save=False,
             initial=initial_path,
-            edit_tip="Path to the .rigid_model_v2 (v1-v3 or v5-v8) file to import.",
+            edit_tip=path_tip,
+            browse_tip="Select one or multiple .rigid_model_v2 files to import.",
+            multi=True,
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
         )
-        _add_row(form, "Model File:", path_row, "Path to the .rigid_model_v2 file to import.")
+        _add_row(form, "Model File(s):", path_row, path_tip)
 
         self.lods_combo = QtWidgets.QComboBox(self)
         _populate_combo(
@@ -292,6 +429,23 @@ class ImportRmv2Dialog(_BaseIoDialog):
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
 
+        self.create_helpers_check = QtWidgets.QCheckBox(
+            "Create Helper hierarchy objects (Root / LOD Dummies)", self
+        )
+        self.create_helpers_check.setChecked(True)
+        _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
+        form.addRow("", self.create_helpers_check)
+
+        self.combine_lod_subobjects_check = QtWidgets.QCheckBox(
+            "Combine LOD subobjects into one mesh/poly per LOD", self
+        )
+        self.combine_lod_subobjects_check.setChecked(False)
+        _set_tip(
+            self.combine_lod_subobjects_check,
+            metadata.FIELD_TOOLTIPS["combine_lod_subobjects"],
+        )
+        form.addRow("", self.combine_lod_subobjects_check)
+
         self.attach_empties_check = QtWidgets.QCheckBox(
             "Create Point helpers for attachment points", self
         )
@@ -329,10 +483,135 @@ class ImportRmv2Dialog(_BaseIoDialog):
         )
         form.addRow("", self.import_as_editable_poly_check)
 
+        self.create_helpers_check.toggled.connect(self._sync_helper_dependent_controls)
+
         layout.addLayout(form)
-        self._add_ok_cancel(layout, "Missing File", "Select a .rigid_model_v2 file to import.")
+        self._add_ok_cancel(
+            layout, "Missing File", "Select one or more .rigid_model_v2 files to import."
+        )
+        self._restore_dialog_settings()
+        self._sync_helper_dependent_controls()
+
+    def _sync_helper_dependent_controls(self) -> None:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        self.combine_lod_subobjects_check.setEnabled(not helpers_on)
+        self.attach_empties_check.setEnabled(helpers_on)
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        lods_key = self._settings_key("import_lods")
+        if qs.contains(lods_key):
+            idx = self.lods_combo.findData(
+                _qs_str(qs, lods_key, "ALL"), QtCore.Qt.ItemDataRole.UserRole
+            )
+            if idx >= 0:
+                self.lods_combo.setCurrentIndex(idx)
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+        if qs.contains(self._settings_key("attach_skeleton")):
+            self.attach_skeleton_check.setChecked(
+                _qs_bool(qs, self._settings_key("attach_skeleton"), True)
+            )
+        if qs.contains(self._settings_key("build_materials")):
+            self.build_materials_check.setChecked(
+                _qs_bool(qs, self._settings_key("build_materials"), True)
+            )
+        if qs.contains(self._settings_key("texture_root")):
+            self.texture_root_edit.setText(
+                _qs_str(qs, self._settings_key("texture_root"), "")
+            )
+        if qs.contains(self._settings_key("create_helpers")):
+            self.create_helpers_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("combine_lod_subobjects")):
+            self.combine_lod_subobjects_check.setChecked(
+                _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
+            )
+        if qs.contains(self._settings_key("create_attach_empties")):
+            self.attach_empties_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_attach_empties"), False)
+            )
+        if qs.contains(self._settings_key("create_smoothing_groups")):
+            self.create_smoothing_groups_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_smoothing_groups"), True)
+            )
+        if qs.contains(self._settings_key("import_explicit_normals")):
+            self.import_explicit_normals_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_explicit_normals"), True)
+            )
+        if qs.contains(self._settings_key("import_as_editable_poly")):
+            self.import_as_editable_poly_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
+            )
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        qs.setValue(
+            self._settings_key("import_lods"),
+            self.lods_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
+        )
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        qs.setValue(
+            self._settings_key("attach_skeleton"),
+            bool(self.attach_skeleton_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("build_materials"),
+            bool(self.build_materials_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("texture_root"),
+            self.texture_root_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("create_helpers"),
+            bool(self.create_helpers_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("combine_lod_subobjects"),
+            bool(self.combine_lod_subobjects_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("create_attach_empties"),
+            bool(self.attach_empties_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("create_smoothing_groups"),
+            bool(self.create_smoothing_groups_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_explicit_normals"),
+            bool(self.import_explicit_normals_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_as_editable_poly"),
+            bool(self.import_as_editable_poly_check.isChecked()),
+        )
+        super()._save_dialog_settings()
+
+    def filepaths(self) -> list[str]:
+        return parse_multi_paths(self.path_edit.text())
+
+    def filepath(self) -> str:
+        paths = self.filepaths()
+        return paths[0] if paths else ""
 
     def get_options(self) -> dict[str, Any]:
+        helpers_on = bool(self.create_helpers_check.isChecked())
         return {
             "import_lods": self.lods_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
             "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
@@ -340,6 +619,9 @@ class ImportRmv2Dialog(_BaseIoDialog):
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "create_helpers": helpers_on,
+            "combine_lod_subobjects": (not helpers_on)
+            and bool(self.combine_lod_subobjects_check.isChecked()),
             "create_attach_empties": bool(self.attach_empties_check.isChecked()),
             "create_smoothing_groups": bool(
                 self.create_smoothing_groups_check.isChecked()
@@ -361,11 +643,12 @@ class ExportRmv2Dialog(_BaseIoDialog):
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Export Total War Model (.rigid_model_v2)")
         self.setMinimumWidth(480)
 
@@ -477,16 +760,19 @@ class ExportRmv2Dialog(_BaseIoDialog):
 class ImportAnimDialog(_BaseIoDialog):
     """Options dialog for importing `.anim` files."""
 
+    _settings_group = "dialogs/ImportAnim"
+
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Import Total War Animation (.anim)")
         self.setMinimumWidth(480)
 
@@ -499,6 +785,8 @@ class ImportAnimDialog(_BaseIoDialog):
             save=False,
             initial=initial_path,
             edit_tip="Path to the .anim file (v0, v1, v4-v8).",
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
         )
         _add_row(form, "Anim File:", path_row, "Path to the .anim file to import.")
 
@@ -537,6 +825,55 @@ class ImportAnimDialog(_BaseIoDialog):
 
         layout.addLayout(form)
         self._add_ok_cancel(layout, "Missing File", "Select a .anim file to import.")
+        self._restore_dialog_settings()
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        mode_key = self._settings_key("mode")
+        if qs.contains(mode_key):
+            raw_mode = _qs_str(qs, mode_key, "")
+            target_mode = raw_mode if raw_mode else None
+            idx = self.mode_combo.findData(target_mode, QtCore.Qt.ItemDataRole.UserRole)
+            if idx >= 0:
+                self.mode_combo.setCurrentIndex(idx)
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+        if qs.contains(self._settings_key("import_animation")):
+            self.import_anim_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_animation"), False)
+            )
+        if qs.contains(self._settings_key("attach_meshes")):
+            self.attach_meshes_check.setChecked(
+                _qs_bool(qs, self._settings_key("attach_meshes"), True)
+            )
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        mode_val = self.mode_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
+        qs.setValue(self._settings_key("mode"), "" if mode_val is None else str(mode_val))
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        qs.setValue(
+            self._settings_key("import_animation"),
+            bool(self.import_anim_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("attach_meshes"),
+            bool(self.attach_meshes_check.isChecked()),
+        )
+        super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
         return {
@@ -556,11 +893,12 @@ class ExportAnimDialog(_BaseIoDialog):
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Export Total War Animation (.anim)")
         self.setMinimumWidth(480)
 
@@ -678,17 +1016,20 @@ class ExportAnimDialog(_BaseIoDialog):
 class ImportArmDialog(_BaseIoDialog):
     """Options dialog for importing `.animatable_rigid_model` / `.rigid_model`."""
 
+    _settings_group = "dialogs/ImportArm"
+
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         default_texture_root: str = "",
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Import ARM / Rigid Model (.animatable_rigid_model / .rigid_model)")
         self.setMinimumWidth(480)
 
@@ -701,6 +1042,8 @@ class ImportArmDialog(_BaseIoDialog):
             save=False,
             initial=initial_path,
             edit_tip="Path to the .animatable_rigid_model or .rigid_model file to import.",
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
         )
         _add_row(form, "ARM / Rigid File:", path_row, "Path to the ARM or Rigid Model file.")
 
@@ -735,6 +1078,13 @@ class ImportArmDialog(_BaseIoDialog):
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
 
+        self.create_helpers_check = QtWidgets.QCheckBox(
+            "Create Helper hierarchy objects (Root / LOD Dummies)", self
+        )
+        self.create_helpers_check.setChecked(True)
+        _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
+        form.addRow("", self.create_helpers_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -749,6 +1099,70 @@ class ImportArmDialog(_BaseIoDialog):
         self._add_ok_cancel(
             layout, "Missing File", "Select an .animatable_rigid_model or .rigid_model file."
         )
+        self._restore_dialog_settings()
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+        if qs.contains(self._settings_key("attach_skeleton")):
+            self.attach_skeleton_check.setChecked(
+                _qs_bool(qs, self._settings_key("attach_skeleton"), True)
+            )
+        if qs.contains(self._settings_key("build_materials")):
+            self.build_materials_check.setChecked(
+                _qs_bool(qs, self._settings_key("build_materials"), True)
+            )
+        if qs.contains(self._settings_key("texture_root")):
+            self.texture_root_edit.setText(
+                _qs_str(qs, self._settings_key("texture_root"), "")
+            )
+        if qs.contains(self._settings_key("create_helpers")):
+            self.create_helpers_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("import_as_editable_poly")):
+            self.import_as_editable_poly_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
+            )
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        qs.setValue(
+            self._settings_key("attach_skeleton"),
+            bool(self.attach_skeleton_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("build_materials"),
+            bool(self.build_materials_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("texture_root"),
+            self.texture_root_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("create_helpers"),
+            bool(self.create_helpers_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_as_editable_poly"),
+            bool(self.import_as_editable_poly_check.isChecked()),
+        )
+        super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
         return {
@@ -757,6 +1171,7 @@ class ImportArmDialog(_BaseIoDialog):
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "create_helpers": bool(self.create_helpers_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -771,11 +1186,12 @@ class ExportArmDialog(_BaseIoDialog):
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Export ARM / Rigid Model (.animatable_rigid_model / .rigid_model)")
         self.setMinimumWidth(480)
 
@@ -846,16 +1262,19 @@ class ExportArmDialog(_BaseIoDialog):
 class ImportVmpfDialog(_BaseIoDialog):
     """Options dialog for importing Shogun 2 `.variant_part_mesh` files."""
 
+    _settings_group = "dialogs/ImportVmpf"
+
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Import Variant Part Mesh (.variant_part_mesh)")
         self.setMinimumWidth(480)
 
@@ -868,6 +1287,8 @@ class ImportVmpfDialog(_BaseIoDialog):
             save=False,
             initial=initial_path,
             edit_tip="Path to the Shogun 2 .variant_part_mesh file.",
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
         )
         _add_row(form, "VMPF File:", path_row, "Path to the .variant_part_mesh file to import.")
 
@@ -892,6 +1313,13 @@ class ImportVmpfDialog(_BaseIoDialog):
         _set_tip(self.attach_skeleton_check, metadata.FIELD_TOOLTIPS["attach_skeleton"])
         form.addRow("", self.attach_skeleton_check)
 
+        self.create_helpers_check = QtWidgets.QCheckBox(
+            "Create Helper hierarchy objects (Root / LOD Dummies)", self
+        )
+        self.create_helpers_check.setChecked(True)
+        _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
+        form.addRow("", self.create_helpers_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -914,11 +1342,68 @@ class ImportVmpfDialog(_BaseIoDialog):
         self._add_ok_cancel(
             layout, "Missing File", "Select a .variant_part_mesh file to import."
         )
+        self._restore_dialog_settings()
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        if qs.contains(self._settings_key("skeleton_path")):
+            self.skeleton_path_edit.setText(
+                _qs_str(qs, self._settings_key("skeleton_path"), "")
+            )
+        if qs.contains(self._settings_key("attach_skeleton")):
+            self.attach_skeleton_check.setChecked(
+                _qs_bool(qs, self._settings_key("attach_skeleton"), True)
+            )
+        if qs.contains(self._settings_key("create_helpers")):
+            self.create_helpers_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("import_as_editable_poly")):
+            self.import_as_editable_poly_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
+            )
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        qs.setValue(
+            self._settings_key("skeleton_path"),
+            self.skeleton_path_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("attach_skeleton"),
+            bool(self.attach_skeleton_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("create_helpers"),
+            bool(self.create_helpers_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_as_editable_poly"),
+            bool(self.import_as_editable_poly_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
         return {
             "skeleton_path": self.skeleton_path_edit.text().strip(),
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
+            "create_helpers": bool(self.create_helpers_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -935,11 +1420,12 @@ class ExportVmpfDialog(_BaseIoDialog):
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Export Variant Part Mesh (.variant_part_mesh)")
         self.setMinimumWidth(480)
 
@@ -1028,17 +1514,20 @@ class ExportVmpfDialog(_BaseIoDialog):
 class ImportVwmDialog(_BaseIoDialog):
     """Options dialog for importing `.variant_weighted_mesh` files."""
 
+    _settings_group = "dialogs/ImportVwm"
+
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         default_texture_root: str = "",
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Import Variant Weighted Mesh (.variant_weighted_mesh)")
         self.setMinimumWidth(480)
 
@@ -1051,6 +1540,8 @@ class ImportVwmDialog(_BaseIoDialog):
             save=False,
             initial=initial_path,
             edit_tip="Path to the Empire / Napoleon .variant_weighted_mesh file.",
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
         )
         _add_row(form, "VWM File:", path_row, "Path to the .variant_weighted_mesh file.")
 
@@ -1101,6 +1592,13 @@ class ImportVwmDialog(_BaseIoDialog):
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
 
+        self.create_helpers_check = QtWidgets.QCheckBox(
+            "Create Helper hierarchy objects (Root / LOD Dummies)", self
+        )
+        self.create_helpers_check.setChecked(True)
+        _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
+        form.addRow("", self.create_helpers_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1123,6 +1621,89 @@ class ImportVwmDialog(_BaseIoDialog):
         self._add_ok_cancel(
             layout, "Missing File", "Select a .variant_weighted_mesh file to import."
         )
+        self._restore_dialog_settings()
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        lods_key = self._settings_key("import_lods")
+        if qs.contains(lods_key):
+            idx = self.lods_combo.findData(
+                _qs_str(qs, lods_key, "ALL"), QtCore.Qt.ItemDataRole.UserRole
+            )
+            if idx >= 0:
+                self.lods_combo.setCurrentIndex(idx)
+        if qs.contains(self._settings_key("skeleton_path")):
+            self.skeleton_path_edit.setText(
+                _qs_str(qs, self._settings_key("skeleton_path"), "")
+            )
+        if qs.contains(self._settings_key("hide_variants")):
+            self.hide_variants_check.setChecked(
+                _qs_bool(qs, self._settings_key("hide_variants"), True)
+            )
+        if qs.contains(self._settings_key("build_materials")):
+            self.build_materials_check.setChecked(
+                _qs_bool(qs, self._settings_key("build_materials"), True)
+            )
+        if qs.contains(self._settings_key("texture_root")):
+            self.texture_root_edit.setText(
+                _qs_str(qs, self._settings_key("texture_root"), "")
+            )
+        if qs.contains(self._settings_key("create_helpers")):
+            self.create_helpers_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("import_as_editable_poly")):
+            self.import_as_editable_poly_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
+            )
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        qs.setValue(
+            self._settings_key("import_lods"),
+            self.lods_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
+        )
+        qs.setValue(
+            self._settings_key("skeleton_path"),
+            self.skeleton_path_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("hide_variants"),
+            bool(self.hide_variants_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("build_materials"),
+            bool(self.build_materials_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("texture_root"),
+            self.texture_root_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("create_helpers"),
+            bool(self.create_helpers_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_as_editable_poly"),
+            bool(self.import_as_editable_poly_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
         return {
@@ -1131,6 +1712,7 @@ class ImportVwmDialog(_BaseIoDialog):
             "hide_variants": bool(self.hide_variants_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "create_helpers": bool(self.create_helpers_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -1147,11 +1729,12 @@ class ExportVwmDialog(_BaseIoDialog):
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Export Variant Weighted Mesh (.variant_weighted_mesh)")
         self.setMinimumWidth(480)
 
@@ -1209,17 +1792,20 @@ class ExportVwmDialog(_BaseIoDialog):
 class ImportRmaDialog(_BaseIoDialog):
     """Options dialog for importing `.rigid_model_animation` files."""
 
+    _settings_group = "dialogs/ImportRma"
+
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         default_texture_root: str = "",
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Import Rigid Model Animation (.rigid_model_animation)")
         self.setMinimumWidth(480)
 
@@ -1232,6 +1818,8 @@ class ImportRmaDialog(_BaseIoDialog):
             save=False,
             initial=initial_path,
             edit_tip="Path to the .rigid_model_animation file.",
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
         )
         _add_row(form, "RMA File:", path_row, "Path to the .rigid_model_animation file to import.")
 
@@ -1258,6 +1846,13 @@ class ImportRmaDialog(_BaseIoDialog):
         )
         _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
 
+        self.create_helpers_check = QtWidgets.QCheckBox(
+            "Create Helper hierarchy objects (Root / LOD Dummies)", self
+        )
+        self.create_helpers_check.setChecked(True)
+        _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
+        form.addRow("", self.create_helpers_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1280,12 +1875,77 @@ class ImportRmaDialog(_BaseIoDialog):
         self._add_ok_cancel(
             layout, "Missing File", "Select a .rigid_model_animation file to import."
         )
+        self._restore_dialog_settings()
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        if qs.contains(self._settings_key("import_skeleton")):
+            self.import_skeleton_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_skeleton"), True)
+            )
+        if qs.contains(self._settings_key("build_materials")):
+            self.build_materials_check.setChecked(
+                _qs_bool(qs, self._settings_key("build_materials"), True)
+            )
+        if qs.contains(self._settings_key("texture_root")):
+            self.texture_root_edit.setText(
+                _qs_str(qs, self._settings_key("texture_root"), "")
+            )
+        if qs.contains(self._settings_key("create_helpers")):
+            self.create_helpers_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("import_as_editable_poly")):
+            self.import_as_editable_poly_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
+            )
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        qs.setValue(
+            self._settings_key("import_skeleton"),
+            bool(self.import_skeleton_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("build_materials"),
+            bool(self.build_materials_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("texture_root"),
+            self.texture_root_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("create_helpers"),
+            bool(self.create_helpers_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_as_editable_poly"),
+            bool(self.import_as_editable_poly_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
         return {
             "import_skeleton": bool(self.import_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
+            "create_helpers": bool(self.create_helpers_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -1302,11 +1962,12 @@ class ExportRmaDialog(_BaseIoDialog):
         parent: QtWidgets.QWidget | None = None,
         *,
         backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
         default_scale: float = 1.0,
         default_auto_unit_scale: bool = True,
         initial_path: str = "",
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, qsettings=qsettings)
         self.setWindowTitle("Export Rigid Model Animation (.rigid_model_animation)")
         self.setMinimumWidth(480)
 

@@ -75,8 +75,8 @@ def _import_skinned_part(
     *,
     name: str,
     scale: float,
-    lod_node: Any,
-    lod_name: str,
+    lod_node: Any | None,
+    lod_name: str | None,
     skel_root: Any,
     frames: dict[int, np.ndarray],
     warnings: list[str],
@@ -121,7 +121,8 @@ def _import_skinned_part(
         world_mat4=np.eye(4, dtype=np.float64),
         parent=lod_node,
     )
-    backend.add_node_to_layer(lod_name, node)
+    if lod_name:
+        backend.add_node_to_layer(lod_name, node)
 
     extra: dict[str, Any] = {
         "vwm_has_names": bool(vwm.has_names),
@@ -138,7 +139,7 @@ def _import_skinned_part(
         vertex_format="AUTO",
         material_id="AUTO",
         alpha_mode="NONE",
-        assigned_lod_name=lod_name,
+        assigned_lod_name=lod_name or "",
         extra_json=json.dumps(extra),
     )
     metadata.write_mesh_settings(backend, node, ms)
@@ -207,6 +208,10 @@ def import_file(
         bool(opts.get("auto_unit_scale", True)),
     )
 
+    create_helpers = bool(opts.get("create_helpers", True))
+    created_nodes: list[Any] = []
+    lod_mesh_groups: list[tuple[int, list[Any]]] = []
+
     with backend.undo_block(f"Import Total War VWM ({stem})"):
         frames = (
             skeleton.bind_frames_in_game_space(
@@ -221,24 +226,27 @@ def import_file(
             else {}
         )
 
-        root = scene_layout.find_root_by_name(backend, stem)
-        if root is None:
-            root = scene_layout.new_root(backend, stem, version=8, scale=scale)
         first_vwm = loaded_lods[0][1]
-        rs = metadata.read_root_settings(backend, root) or metadata.RootSettings()
-        rs.container = "VWM"
-        rs.vwm_version = int(first_vwm.version)
-        if skel_root is not None:
-            scene_layout.adopt_skeleton(backend, root, skel_root)
-            ss = metadata.read_skeleton_settings(backend, skel_root)
-            if ss is not None and ss.skeleton_name:
-                rs.skeleton_name = ss.skeleton_name
-        if first_vwm.version >= 1:
-            rs.shader_params = metadata.params_from_tw(
-                first_vwm.float_params, first_vwm.vec4_params
-            )
-            rs.shader_params_initialized = True
-        metadata.write_root_settings(backend, root, rs)
+        if create_helpers:
+            root = scene_layout.find_root_by_name(backend, stem)
+            if root is None:
+                root = scene_layout.new_root(backend, stem, version=8, scale=scale)
+            rs = metadata.read_root_settings(backend, root) or metadata.RootSettings()
+            rs.container = "VWM"
+            rs.vwm_version = int(first_vwm.version)
+            if skel_root is not None:
+                scene_layout.adopt_skeleton(backend, root, skel_root)
+                ss = metadata.read_skeleton_settings(backend, skel_root)
+                if ss is not None and ss.skeleton_name:
+                    rs.skeleton_name = ss.skeleton_name
+            if first_vwm.version >= 1:
+                rs.shader_params = metadata.params_from_tw(
+                    first_vwm.float_params, first_vwm.vec4_params
+                )
+                rs.shader_params_initialized = True
+            metadata.write_root_settings(backend, root, rs)
+        else:
+            root = None
 
         lod_pairs: list[tuple[int, Any]] = []
         part_nodes_by_lod: list[tuple[int, list[Any]]] = []
@@ -249,13 +257,18 @@ def import_file(
         import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
 
         for level, vwm in loaded_lods:
-            lod_name = f"{stem}_lod{level}"
-            lod_node = scene_layout.find_or_new_lod(
-                backend, root, lod_name, level=level, scale=scale
-            )
-            lod_pairs.append((level, lod_node))
+            if create_helpers:
+                lod_name: str | None = f"{stem}_lod{level}"
+                lod_node = scene_layout.find_or_new_lod(
+                    backend, root, lod_name, level=level, scale=scale
+                )
+                lod_pairs.append((level, lod_node))
+            else:
+                lod_name = None
+                lod_node = None
 
             part_nodes: list[Any] = []
+            lod_all_nodes: list[Any] = []
             for p_idx, part in enumerate(vwm.parts):
                 pname = part.name or f"{stem}_part{p_idx}"
                 if len(loaded_lods) > 1:
@@ -275,6 +288,8 @@ def import_file(
                     import_as_editable_poly=import_as_editable_poly,
                 )
                 part_nodes.append(node)
+                lod_all_nodes.append(node)
+                created_nodes.append(node)
                 total_meshes += 1
                 total_verts += vc
                 total_tris += tc
@@ -285,7 +300,7 @@ def import_file(
                     aname = f"{aname}_lod{level}"
                 att_mesh = att.mesh
                 att_mesh.bone_index = int(att.bone)
-                import_arm.build_arm_mesh_node(
+                att_node = import_arm.build_arm_mesh_node(
                     backend,
                     att_mesh,
                     name=aname,
@@ -298,23 +313,30 @@ def import_file(
                     options=opts,
                     bone_nodes=bone_nodes if opts.get("attach_skeleton", True) else None,
                 )
+                lod_all_nodes.append(att_node)
+                created_nodes.append(att_node)
                 total_meshes += 1
                 total_verts += int(att_mesh.vertex_count)
                 total_tris += len(att_mesh.indices) // 3
 
             part_nodes_by_lod.append((level, part_nodes))
+            lod_mesh_groups.append((level, lod_all_nodes))
 
-        scene_layout.show_only_most_detailed_lod(backend, lod_pairs)
+        if create_helpers:
+            scene_layout.show_only_most_detailed_lod(backend, lod_pairs)
+        else:
+            scene_layout.show_only_most_detailed_lod_nodes(backend, lod_mesh_groups)
         if hide_variants:
             for _lvl, part_nodes in part_nodes_by_lod:
                 if len(part_nodes) > 1:
                     scene_layout.show_only_first(backend, part_nodes)
 
     stats = {
-        "lods": len(lod_pairs),
+        "lods": len(lod_pairs) if create_helpers else len(lod_mesh_groups),
         "meshes": total_meshes,
         "vertices": total_verts,
         "triangles": total_tris,
         "version": int(first_vwm.version),
+        "nodes": created_nodes,
     }
     return root, stats, warnings

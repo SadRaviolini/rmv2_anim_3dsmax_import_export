@@ -30,6 +30,15 @@ Total War binary formats store positions and animation translations in **metres*
 
 ---
 
+## Import Workflow, Persistent Dialogs, Helpers & Multi-File RMV2
+
+- **Persistent Import Settings**: All import dialogs (`RMV2`, `Anim`, `ARM`/`RIGID`, `VMPF`, `VWM`, `RMA`) automatically remember their last-used checkbox, dropdown, scale, directory, and texture root options across close/reopen and 3ds Max restarts via `QSettings`.
+- **Disable Helper Hierarchy Objects**: Uncheck **Create Helper hierarchy objects (Root / LOD Dummies)** on any mesh import dialog to skip creating Dummy helpers and per-LOD layers—meshes/polys are imported directly onto the **currently active layer** (with coarser LOD nodes hidden instead of layers).
+- **Combine LOD Subobjects (`_lod0X` + Multi/Sub-Object Material)**: When Helper creation is disabled in the RMV2 importer, enable **Combine LOD subobjects into one mesh/poly per LOD** to merge each LOD's subobjects into a single `Editable_Mesh` or `Editable_Poly` named `<SourceFileStem>_lod01`, `<SourceFileStem>_lod02`, ... (1-based) with unique per-element 1-based **Material IDs** and an assigned **Multi/Sub-Object** (`Multimaterial`) material when material creation is enabled.
+- **Multi-File RMV2 Import**: Select multiple `.rigid_model_v2` files at once (separated by `;` or multi-selected in Browse) to import every file onto its own separate layer (nesting per-LOD sub-layers underneath when Helper hierarchy creation is enabled).
+
+---
+
 ## Requirements
 
 - **Autodesk 3ds Max 2025 or 2026** (ships with Python 3.11 and PySide6 6.5.3).

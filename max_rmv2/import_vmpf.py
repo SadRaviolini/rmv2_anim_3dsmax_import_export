@@ -26,8 +26,8 @@ def _import_part_mesh(
     *,
     name: str,
     scale: float,
-    lod_node: Any,
-    lod_name: str,
+    lod_node: Any | None,
+    lod_name: str | None,
     skel_root: Any | None,
     bone_nodes: dict[int, Any],
     frames: dict[int, np.ndarray],
@@ -107,7 +107,8 @@ def _import_part_mesh(
         world_mat4=np.eye(4, dtype=np.float64),
         parent=lod_node,
     )
-    backend.add_node_to_layer(lod_name, node)
+    if lod_name:
+        backend.add_node_to_layer(lod_name, node)
 
     part_mat_names = (
         list(part.material_names)
@@ -128,7 +129,7 @@ def _import_part_mesh(
         shader_name="",
         matrix_index=bone_idx,
         material_names=part_mat_names,
-        assigned_lod_name=lod_name,
+        assigned_lod_name=lod_name or "",
         extra_json=json.dumps(extra) if extra else "",
     )
     metadata.write_mesh_settings(backend, node, ms)
@@ -198,6 +199,10 @@ def import_file(
         )
         warnings.extend(skel_warnings)
 
+    create_helpers = bool(opts.get("create_helpers", True))
+    created_nodes: list[Any] = []
+    lod_mesh_groups: list[tuple[int, list[Any]]] = []
+
     with backend.undo_block(f"Import Total War VMPF ({stem})"):
         frames: dict[int, np.ndarray] = {}
         if vmpf.is_skinned and vmpf.parts:
@@ -221,29 +226,43 @@ def import_file(
                         "parts may remain unposed until bound to a skeleton"
                     )
 
-        root = scene_layout.new_root(
-            backend,
-            stem,
-            skeleton_name=vmpf.skeleton_name,
-            version=8,
-            scale=scale,
-        )
-        rs = metadata.RootSettings(
-            is_rmv2_root=True,
-            container="VMPF",
-            vmpf_version=int(vmpf.version),
-            skeleton_name=vmpf.skeleton_name,
-            lod_overrides=metadata.default_lod_overrides(
-                int(vmpf.version), rigged=vmpf.is_skinned, container="VMPF"
-            ),
-            shader_params=metadata.params_from_tw(vmpf.float_params, vmpf.vec4_params),
-            shader_params_initialized=True,
-            material_names=list(vmpf.material_names),
-            has_attachment=bool(vmpf.attachment is not None),
-        )
-        metadata.write_root_settings(backend, root, rs)
-        if skel_root is not None:
-            scene_layout.adopt_skeleton(backend, root, skel_root)
+        root_extra: dict[str, Any] = {}
+        if vmpf.attachment is not None:
+            aname, amatrix, abone = vmpf.attachment
+            root_extra["vmpf_attachment"] = [str(aname), [float(x) for x in amatrix], int(abone)]
+        if vmpf.trailer_extra:
+            root_extra["vmpf_trailer_extra"] = bytes(vmpf.trailer_extra).hex()
+        if vmpf.trailer_raw is not None:
+            root_extra["vmpf_trailer_raw"] = bytes(vmpf.trailer_raw).hex()
+        if vmpf.declared_totals is not None:
+            root_extra["vmpf_declared_totals"] = [int(v) for v in vmpf.declared_totals]
+
+        if create_helpers:
+            root = scene_layout.new_root(
+                backend,
+                stem,
+                skeleton_name=vmpf.skeleton_name,
+                version=8,
+                scale=scale,
+            )
+            rs = metadata.RootSettings(
+                is_rmv2_root=True,
+                container="VMPF",
+                vmpf_version=int(vmpf.version),
+                skeleton_name=vmpf.skeleton_name,
+                lod_overrides=metadata.default_lod_overrides(
+                    int(vmpf.version), rigged=vmpf.is_skinned, container="VMPF"
+                ),
+                shader_params=metadata.params_from_tw(vmpf.float_params, vmpf.vec4_params),
+                shader_params_initialized=True,
+                material_names=list(vmpf.material_names),
+                has_attachment=bool(vmpf.attachment is not None),
+            )
+            metadata.write_root_settings(backend, root, rs)
+            if skel_root is not None:
+                scene_layout.adopt_skeleton(backend, root, skel_root)
+        else:
+            root = None
 
         bone_nodes = (
             skeleton.bone_nodes_by_index(backend, skel_root)
@@ -256,27 +275,21 @@ def import_file(
         total_verts = 0
         total_tris = 0
 
-        root_extra: dict[str, Any] = {}
-        if vmpf.attachment is not None:
-            aname, amatrix, abone = vmpf.attachment
-            root_extra["vmpf_attachment"] = [str(aname), [float(x) for x in amatrix], int(abone)]
-        if vmpf.trailer_extra:
-            root_extra["vmpf_trailer_extra"] = bytes(vmpf.trailer_extra).hex()
-        if vmpf.trailer_raw is not None:
-            root_extra["vmpf_trailer_raw"] = bytes(vmpf.trailer_raw).hex()
-        if vmpf.declared_totals is not None:
-            root_extra["vmpf_declared_totals"] = [int(v) for v in vmpf.declared_totals]
-
         import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
 
         if is_library:
-            lod_name = f"{stem}_lod0"
-            lod_node = scene_layout.new_lod(backend, root, lod_name, level=0, scale=scale)
-            lod_pairs.append((0, lod_node))
+            if create_helpers:
+                lod_name: str | None = f"{stem}_lod0"
+                lod_node = scene_layout.new_lod(backend, root, lod_name, level=0, scale=scale)
+                lod_pairs.append((0, lod_node))
+            else:
+                lod_name = None
+                lod_node = None
+            lod_nodes: list[Any] = []
             for idx, part in enumerate(vmpf.parts):
                 part_name = part.name or f"{stem}_{idx}"
                 extra = dict(root_extra) if idx == 0 else {}
-                _, vc, tc = _import_part_mesh(
+                node, vc, tc = _import_part_mesh(
                     backend,
                     vmpf,
                     part,
@@ -292,18 +305,25 @@ def import_file(
                     warnings=warnings,
                     import_as_editable_poly=import_as_editable_poly,
                 )
+                created_nodes.append(node)
+                lod_nodes.append(node)
                 total_verts += vc
                 total_tris += tc
+            lod_mesh_groups.append((0, lod_nodes))
         else:
             for lod_idx, part in enumerate(vmpf.parts):
-                lod_name = f"{stem}_lod{lod_idx}"
-                lod_node = scene_layout.new_lod(
-                    backend, root, lod_name, level=lod_idx, scale=scale
-                )
-                lod_pairs.append((lod_idx, lod_node))
+                if create_helpers:
+                    lod_name = f"{stem}_lod{lod_idx}"
+                    lod_node = scene_layout.new_lod(
+                        backend, root, lod_name, level=lod_idx, scale=scale
+                    )
+                    lod_pairs.append((lod_idx, lod_node))
+                else:
+                    lod_name = None
+                    lod_node = None
                 part_name = f"{stem}_lod{lod_idx}" if len(vmpf.parts) > 1 else stem
                 extra = dict(root_extra) if lod_idx == 0 else {}
-                _, vc, tc = _import_part_mesh(
+                node, vc, tc = _import_part_mesh(
                     backend,
                     vmpf,
                     part,
@@ -319,17 +339,23 @@ def import_file(
                     warnings=warnings,
                     import_as_editable_poly=import_as_editable_poly,
                 )
+                created_nodes.append(node)
+                lod_mesh_groups.append((lod_idx, [node]))
                 total_verts += vc
                 total_tris += tc
 
-        scene_layout.show_only_most_detailed_lod(backend, lod_pairs)
+        if create_helpers:
+            scene_layout.show_only_most_detailed_lod(backend, lod_pairs)
+        else:
+            scene_layout.show_only_most_detailed_lod_nodes(backend, lod_mesh_groups)
 
     stats = {
-        "lods": len(lod_pairs),
+        "lods": len(lod_pairs) if create_helpers else len(lod_mesh_groups),
         "meshes": len(vmpf.parts),
         "vertices": total_verts,
         "triangles": total_tris,
         "version": int(vmpf.version),
         "vertex_format": int(vmpf.vertex_format),
+        "nodes": created_nodes,
     }
     return root, stats, warnings

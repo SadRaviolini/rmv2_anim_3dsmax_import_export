@@ -200,6 +200,11 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         self._qsettings.sync()
 
+    def closeEvent(self, event: Any) -> None:
+        self._save_preferences()
+        self._qsettings.sync()
+        super().closeEvent(event)
+
     # ------------------------------------------------------------------
     # Tab builders
     # ------------------------------------------------------------------
@@ -224,7 +229,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.btn_import_rmv2 = QtWidgets.QPushButton("Import .rigid_model_v2...", inner)
         _set_tip(
             self.btn_import_rmv2,
-            "Import a Total War .rigid_model_v2 (v1-v3 Shogun 2, or v5-v8 Rome II through Warhammer III).",
+            "Import one or multiple Total War .rigid_model_v2 (v1-v3 Shogun 2, or v5-v8 Rome II "
+            "through Warhammer III) files into the scene.",
         )
         self.btn_export_rmv2 = QtWidgets.QPushButton("Export .rigid_model_v2...", inner)
         _set_tip(
@@ -1648,6 +1654,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
     def _dialog_defaults(self) -> dict[str, Any]:
         return {
             "backend": self.backend,
+            "qsettings": self._qsettings,
             "default_scale": self.get_default_scale(),
             "default_auto_unit_scale": self.get_auto_unit_scale(),
         }
@@ -1708,16 +1715,33 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
+        paths = dlg.filepaths()
+        opts = dlg.get_options()
         try:
-            root, stats, warnings = import_rmv2.import_file(
-                self.backend, dlg.filepath(), dlg.get_options()
-            )
-            self.backend.set_selection([root])
-            self.refresh_from_selection()
-            self._append_log(
-                f"Imported RMV2 '{os.path.basename(dlg.filepath())}': "
-                f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
-            )
+            if len(paths) > 1:
+                roots, stats, warnings = import_rmv2.import_files(
+                    self.backend, paths, opts
+                )
+                sel = roots if roots else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['files']} RMV2 files: "
+                    f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+                )
+            else:
+                root, stats, warnings = import_rmv2.import_file(
+                    self.backend, dlg.filepath(), opts
+                )
+                sel = [root] if root is not None else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported RMV2 '{os.path.basename(dlg.filepath())}': "
+                    f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+                )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
         except (import_rmv2.Rmv2ImportError, OSError, ValueError, RuntimeError) as exc:
@@ -1812,7 +1836,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             root, stats, warnings = import_arm.import_file(
                 self.backend, dlg.filepath(), dlg.get_options()
             )
-            self.backend.set_selection([root])
+            sel = [root] if root is not None else list(stats.get("nodes", []))
+            if sel:
+                self.backend.set_selection(sel)
             self.refresh_from_selection()
             self._append_log(
                 f"Imported {stats['container']} '{os.path.basename(dlg.filepath())}': "
@@ -1848,7 +1874,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             root, stats, warnings = import_vmpf.import_file(
                 self.backend, dlg.filepath(), dlg.get_options()
             )
-            self.backend.set_selection([root])
+            sel = [root] if root is not None else list(stats.get("nodes", []))
+            if sel:
+                self.backend.set_selection(sel)
             self.refresh_from_selection()
             self._append_log(
                 f"Imported VMPF '{os.path.basename(dlg.filepath())}': "
@@ -1888,7 +1916,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             root, stats, warnings = import_vwm.import_file(
                 self.backend, dlg.filepath(), dlg.get_options()
             )
-            self.backend.set_selection([root])
+            sel = [root] if root is not None else list(stats.get("nodes", []))
+            if sel:
+                self.backend.set_selection(sel)
             self.refresh_from_selection()
             self._append_log(
                 f"Imported VWM '{os.path.basename(dlg.filepath())}': "
@@ -1928,7 +1958,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             root, stats, warnings = import_rma.import_file(
                 self.backend, dlg.filepath(), dlg.get_options()
             )
-            self.backend.set_selection([root])
+            sel = [root] if root is not None else list(stats.get("nodes", []))
+            if sel:
+                self.backend.set_selection(sel)
             self.refresh_from_selection()
             self._append_log(
                 f"Imported RMA '{os.path.basename(dlg.filepath())}': "

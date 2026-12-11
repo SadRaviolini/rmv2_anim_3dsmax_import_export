@@ -61,7 +61,9 @@ def test_all_12_dialogs_and_tooltips(qtbot) -> None:
     )
     qtbot.addWidget(imp_rmv)
     assert imp_rmv.filepath() == "/tmp/unit.rigid_model_v2"
+    assert imp_rmv.filepaths() == ["/tmp/unit.rigid_model_v2"]
     assert "Inches" in imp_rmv.unit_label.text()
+    assert imp_rmv.combine_lod_subobjects_check.isEnabled() is False
     imp_rmv.lods_combo.setCurrentIndex(1)
     imp_rmv.attach_empties_check.setChecked(True)
     assert imp_rmv.get_options() == {
@@ -71,6 +73,8 @@ def test_all_12_dialogs_and_tooltips(qtbot) -> None:
         "attach_skeleton": True,
         "build_materials": True,
         "texture_root": "/tmp/tex",
+        "create_helpers": True,
+        "combine_lod_subobjects": False,
         "create_attach_empties": True,
         "create_smoothing_groups": True,
         "import_explicit_normals": True,
@@ -137,6 +141,7 @@ def test_all_12_dialogs_and_tooltips(qtbot) -> None:
             (ImportRmv2Dialog, ImportArmDialog, ImportVmpfDialog, ImportVwmDialog, ImportRmaDialog),
         ):
             assert opts.get("import_as_editable_poly") is False
+            assert opts.get("create_helpers") is True
         if isinstance(
             dlg,
             (ImportRmv2Dialog, ImportArmDialog, ImportVwmDialog, ImportRmaDialog),
@@ -303,4 +308,106 @@ def test_startup_singleton_docking(qtbot, tmp_path: Path) -> None:
     )
     assert d1 is d2
     assert main_win.findChild(QtWidgets.QDockWidget, "TotalWarRMV2Dock") is d1
+    startup._DOCK_INSTANCE = None
+
+
+def test_import_dialog_settings_persistence_and_multi_paths(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    backend = MockMaxBackend(system_unit_type="inches", system_unit_scale=1.0)
+    ini_path = str(tmp_path / "dialog_prefs.ini")
+
+    qs1 = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
+    dlg1 = ImportRmv2Dialog(
+        backend=backend,
+        qsettings=qs1,
+        default_scale=1.0,
+        default_auto_unit_scale=True,
+        default_texture_root="",
+        initial_path="/tmp/models/beech_a.rigid_model_v2; /tmp/models/beech_b.rigid_model_v2",
+    )
+    qtbot.addWidget(dlg1)
+    assert dlg1.filepaths() == [
+        "/tmp/models/beech_a.rigid_model_v2",
+        "/tmp/models/beech_b.rigid_model_v2",
+    ]
+    assert dlg1.filepath() == "/tmp/models/beech_a.rigid_model_v2"
+    assert dlg1.combine_lod_subobjects_check.isEnabled() is False
+    assert dlg1.attach_empties_check.isEnabled() is True
+
+    dlg1.lods_combo.setCurrentIndex(1)  # FIRST
+    dlg1.auto_unit_check.setChecked(False)
+    dlg1.scale_spin.setValue(2.25)
+    dlg1.attach_skeleton_check.setChecked(False)
+    dlg1.build_materials_check.setChecked(False)
+    dlg1.texture_root_edit.setText("/custom/tex")
+    dlg1.create_helpers_check.setChecked(False)
+    assert dlg1.combine_lod_subobjects_check.isEnabled() is True
+    assert dlg1.attach_empties_check.isEnabled() is False
+    dlg1.combine_lod_subobjects_check.setChecked(True)
+    dlg1.create_smoothing_groups_check.setChecked(False)
+    dlg1.import_explicit_normals_check.setChecked(False)
+    dlg1.import_as_editable_poly_check.setChecked(True)
+    dlg1.accept()
+
+    # Re-open from fresh QSettings instance -> exact state is restored
+    qs2 = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
+    dlg2 = ImportRmv2Dialog(backend=backend, qsettings=qs2)
+    qtbot.addWidget(dlg2)
+    assert dlg2._get_last_dir() == "/tmp/models"
+    assert dlg2.combine_lod_subobjects_check.isEnabled() is True
+    assert dlg2.get_options() == {
+        "import_lods": "FIRST",
+        "auto_unit_scale": False,
+        "global_scale": 2.25,
+        "attach_skeleton": False,
+        "build_materials": False,
+        "texture_root": "/custom/tex",
+        "create_helpers": False,
+        "combine_lod_subobjects": True,
+        "create_attach_empties": False,
+        "create_smoothing_groups": False,
+        "import_explicit_normals": False,
+        "import_as_editable_poly": True,
+    }
+
+    # Changing options and closing via reject() still persists settings
+    dlg2.import_as_editable_poly_check.setChecked(False)
+    dlg2.scale_spin.setValue(0.5)
+    dlg2.reject()
+
+    qs3 = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
+    dlg3 = ImportRmv2Dialog(backend=backend, qsettings=qs3)
+    qtbot.addWidget(dlg3)
+    assert dlg3.get_options()["import_as_editable_poly"] is False
+    assert abs(dlg3.get_options()["global_scale"] - 0.5) < 1e-6
+
+    # Verify ARM dialog persistence as well
+    arm1 = ImportArmDialog(backend=backend, qsettings=qs3)
+    qtbot.addWidget(arm1)
+    arm1.create_helpers_check.setChecked(False)
+    arm1.import_as_editable_poly_check.setChecked(True)
+    arm1.close()
+
+    qs4 = QtCore.QSettings(ini_path, QtCore.QSettings.Format.IniFormat)
+    arm2 = ImportArmDialog(backend=backend, qsettings=qs4)
+    qtbot.addWidget(arm2)
+    assert arm2.get_options()["create_helpers"] is False
+    assert arm2.get_options()["import_as_editable_poly"] is True
+
+    # Verify dock panel multi-file RMV2 import routes through import_files onto separate layers
+    beech_dir = Path(__file__).resolve().parent / "Rome_2_Vegetation_Beech"
+    beech_a = str(beech_dir / "beech_a.rigid_model_v2")
+    beech_b = str(beech_dir / "beech_b.rigid_model_v2")
+    dock = TotalWarDockWidget(backend=backend, qsettings=qs4, interactive=False)
+    qtbot.addWidget(dock)
+
+    monkeypatch.setattr(ImportRmv2Dialog, "exec", lambda self: int(QtWidgets.QDialog.DialogCode.Accepted))
+    monkeypatch.setattr(ImportRmv2Dialog, "filepaths", lambda self: [beech_a, beech_b])
+    monkeypatch.setattr(ImportRmv2Dialog, "filepath", lambda self: beech_a)
+
+    dock.action_import_rmv2()
+    assert "beech_a" in backend.layers
+    assert "beech_b" in backend.layers
+    dock.close()
     startup._DOCK_INSTANCE = None

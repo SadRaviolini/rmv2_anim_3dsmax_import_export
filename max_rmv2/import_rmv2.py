@@ -172,8 +172,8 @@ def _build_cloth_skeleton(
     name: str,
     skel: rf.ClothSkeleton,
     scale: float,
-    parent_lod: Any,
-    layer_name: str,
+    parent_lod: Any | None,
+    layer_name: str | None,
 ) -> Any:
     """Create a 3ds Max bone hierarchy for a weighted cloth's own skeleton."""
     conv = math3d.GAME_TO_MAX_M3
@@ -201,7 +201,8 @@ def _build_cloth_skeleton(
     skel_root = backend.create_dummy(
         name=name, parent=parent_lod, size=0.05 * float(scale)
     )
-    backend.add_node_to_layer(layer_name, skel_root)
+    if layer_name:
+        backend.add_node_to_layer(layer_name, skel_root)
     metadata.write_skeleton_settings(
         backend,
         skel_root,
@@ -214,7 +215,8 @@ def _build_cloth_skeleton(
     for k, m4 in enumerate(world_mats):
         bname = skel.bone_name(k) or f"bone_{k}"
         bnode = backend.create_bone(bname, m4, length, parent=skel_root)
-        backend.add_node_to_layer(layer_name, bnode)
+        if layer_name:
+            backend.add_node_to_layer(layer_name, bnode)
         metadata.write_bone_metadata(
             backend, bnode, metadata.BoneMetadata(bone_index=k, original_name=bname)
         )
@@ -297,18 +299,14 @@ def _collect_attach_points(rmv: rf.RmvFile) -> list[rf.RmvAttachmentPoint]:
     return []
 
 
-def import_file(
-    backend: MaxSceneBackend | None,
+def _import_single_rmv2(
+    backend: MaxSceneBackend,
     filepath: str,
-    options: dict[str, Any] | None = None,
+    opts: dict[str, Any],
+    *,
+    target_layer: str | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
-    """Import one `.rigid_model_v2` (v5-8) file into 3ds Max.
-
-    Returns `(root_node, stats, warnings)`.
-    """
-    if backend is None:
-        backend = get_default_backend()
-    opts = dict(options or {})
+    """Import one `.rigid_model_v2` file inside an active backend undo block."""
     warnings: list[str] = []
 
     with open(filepath, "rb") as handle:
@@ -331,11 +329,39 @@ def import_file(
         bool(opts.get("auto_unit_scale", True)),
     )
 
-    with backend.undo_block(f"Import Total War RMV2 ({stem})"):
-        skel_root = None
-        if opts.get("attach_skeleton", True):
-            skel_root = skeleton.find_context_skeleton(backend)
+    create_helpers = bool(opts.get("create_helpers", True))
+    combine_lods = (not create_helpers) and bool(opts.get("combine_lod_subobjects", False))
+    explicit_layer = (target_layer or "").strip() or None
 
+    skel_root = None
+    if opts.get("attach_skeleton", True):
+        skel_root = skeleton.find_context_skeleton(backend)
+
+    skel_settings = (
+        metadata.read_skeleton_settings(backend, skel_root)
+        if skel_root is not None
+        else None
+    )
+    skel_is_building = (
+        skel_settings is not None
+        and skel_settings.skeleton_name.strip().lower() == "building"
+    )
+    is_shogun2 = rmv.version in rf.SHOGUN2_VERSIONS
+    attach_by_matrix_index = (
+        skel_root is not None
+        and (
+            is_shogun2
+            or (
+                skel_is_building
+                and rmv.skeleton_name.strip().lower() in ("", "building")
+            )
+        )
+    )
+
+    attach_points = _collect_attach_points(rmv)
+
+    if create_helpers:
+        root_layer_name = explicit_layer or stem
         root = scene_layout.new_root(
             backend,
             stem,
@@ -343,31 +369,14 @@ def import_file(
             version=rmv.version,
             scale=scale,
         )
+        if explicit_layer and explicit_layer != stem:
+            backend.ensure_layer(root_layer_name, visible=True)
+            backend.add_node_to_layer(root_layer_name, root)
         if skel_root is not None:
             scene_layout.adopt_skeleton(backend, root, skel_root)
+            if explicit_layer and explicit_layer != stem:
+                backend.add_node_to_layer(root_layer_name, skel_root)
 
-        skel_settings = (
-            metadata.read_skeleton_settings(backend, skel_root)
-            if skel_root is not None
-            else None
-        )
-        skel_is_building = (
-            skel_settings is not None
-            and skel_settings.skeleton_name.strip().lower() == "building"
-        )
-        is_shogun2 = rmv.version in rf.SHOGUN2_VERSIONS
-        attach_by_matrix_index = (
-            skel_root is not None
-            and (
-                is_shogun2
-                or (
-                    skel_is_building
-                    and rmv.skeleton_name.strip().lower() in ("", "building")
-                )
-            )
-        )
-
-        attach_points = _collect_attach_points(rmv)
         root_settings = metadata.RootSettings(
             is_rmv2_root=True,
             container="RMV2",
@@ -391,26 +400,174 @@ def import_file(
             ),
         )
         metadata.write_root_settings(backend, root, root_settings)
+    else:
+        root = None
+        root_layer_name = explicit_layer or ""
+        if explicit_layer:
+            backend.ensure_layer(explicit_layer, visible=True)
 
-        bone_nodes_by_idx = (
-            skeleton.bone_nodes_by_index(backend, skel_root)
-            if skel_root is not None
-            else {}
+    bone_nodes_by_idx = (
+        skeleton.bone_nodes_by_index(backend, skel_root)
+        if skel_root is not None
+        else {}
+    )
+
+    lods = rmv.lods
+    if opts.get("import_lods", "ALL") == "FIRST":
+        lods = lods[:1]
+
+    created_nodes: list[Any] = []
+    stats: dict[str, Any] = {
+        "lods": 0,
+        "meshes": 0,
+        "vertices": 0,
+        "triangles": 0,
+        "nodes": created_nodes,
+    }
+    lod_pairs: list[tuple[int, Any]] = []
+    lod_mesh_groups: list[tuple[int, list[Any]]] = []
+    create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
+    import_explicit_normals = bool(opts.get("import_explicit_normals", True))
+    import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
+
+    def _import_individual_model(
+        lod_index: int,
+        mesh_index: int,
+        model: rf.RmvModel,
+        *,
+        parent_node: Any | None,
+        node_layer: str | None,
+        lod_nodes: list[Any],
+        cloths: list[tuple[rf.RmvModel, Any]],
+        weighted: list[tuple[rf.ClothSkeleton, Any]],
+        ropes: list[tuple[rf.RopeGraph, Any]],
+    ) -> None:
+        material = model.material
+        mesh_data = model.mesh
+        name = material.model_name or f"{stem}_mesh{mesh_index}"
+        if len(lods) > 1:
+            name = f"{name}_lod{lod_index}"
+
+        pivot_max = (
+            np.array(math3d.game_to_max_v(material.pivot), dtype=np.float64) * scale
         )
+        settings = _build_mesh_settings(model, material)
 
-        lods = rmv.lods
-        if opts.get("import_lods", "ALL") == "FIRST":
-            lods = lods[:1]
+        cloth_skel = _cloth_skeleton(model)
+        if cloth_skel is not None:
+            c_skel_root = _build_cloth_skeleton(
+                backend, f"{name}_skeleton", cloth_skel, scale, parent_node, node_layer
+            )
+            node = mesh_build.build_mesh_node(
+                backend=backend,
+                name=name,
+                mesh_data=mesh_data,
+                version=rmv.version,
+                scale=scale,
+                pivot_max=pivot_max,
+                settings=settings,
+                parent=parent_node,
+                layer_name=node_layer,
+                skeleton_root=c_skel_root,
+                warnings=warnings,
+                create_smoothing_groups=create_smoothing_groups,
+                import_explicit_normals=import_explicit_normals,
+                import_as_editable_poly=import_as_editable_poly,
+            )
+            weighted.append((cloth_skel, c_skel_root))
+        elif (rope := _rope_graph(model)) is not None:
+            rope_pos = math3d.game_to_max_points(rope.nodes["position"]) * scale
+            rope_edges = np.stack([rope.links["i"], rope.links["j"]], axis=1)
+            world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
+            node = backend.create_rope_node(
+                name=name,
+                positions=rope_pos,
+                edges=rope_edges,
+                radius=float(rope.radius) * scale,
+                world_mat4=world_mat4,
+                parent=parent_node,
+            )
+            if node_layer:
+                backend.add_node_to_layer(node_layer, node)
+            metadata.write_mesh_settings(backend, node, settings)
+            mesh_build.store_extra_attributes(
+                backend,
+                node,
+                {
+                    "rope_inv_mass": rope.nodes["inv_mass"][:, None],
+                    "rope_u": rope.nodes["u"][:, None],
+                },
+            )
+            ropes.append((rope, node))
+        elif not mesh_data.vertex_count:
+            world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
+            node = backend.create_mesh_node(
+                name=name,
+                positions=np.zeros((0, 3), dtype=np.float32),
+                tris=np.zeros((0, 3), dtype=np.int32),
+                import_as_editable_poly=import_as_editable_poly,
+                world_mat4=world_mat4,
+                parent=parent_node,
+            )
+            if node_layer:
+                backend.add_node_to_layer(node_layer, node)
+            metadata.write_mesh_settings(backend, node, settings)
+        else:
+            node = mesh_build.build_mesh_node(
+                backend=backend,
+                name=name,
+                mesh_data=mesh_data,
+                version=rmv.version,
+                scale=scale,
+                pivot_max=pivot_max,
+                settings=settings,
+                parent=parent_node,
+                layer_name=node_layer,
+                skeleton_root=None if attach_by_matrix_index else skel_root,
+                warnings=warnings,
+                create_smoothing_groups=create_smoothing_groups,
+                import_explicit_normals=import_explicit_normals,
+                import_as_editable_poly=import_as_editable_poly,
+            )
+            if model.material.material_id == rf.MAT_CLOTH:
+                cloths.append((model, node))
+            if (
+                attach_by_matrix_index
+                and int(getattr(material, "matrix_index", -1)) >= 0
+                and not (
+                    mesh_data.bone_indices.size
+                    and np.any(mesh_data.bone_weights > 0.0)
+                )
+            ):
+                bnode = bone_nodes_by_idx.get(int(material.matrix_index))
+                if bnode is not None:
+                    skeleton.attach_rigid_to_bone(backend, node, bnode)
 
-        stats = {"lods": 0, "meshes": 0, "vertices": 0, "triangles": 0}
-        lod_pairs: list[tuple[int, Any]] = []
-        create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
-        import_explicit_normals = bool(opts.get("import_explicit_normals", True))
-        import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
+        _store_collider(backend, node, material, scale, pivot_max)
 
-        for lod_index, lod in enumerate(lods):
-            lod_level = int(lod.lod_level if rmv.version >= 7 else lod_index)
-            lod_name = f"{stem}_lod{lod_index}"
+        if opts.get("build_materials", True):
+            mat_textures = [
+                (int(t), p) for t, p in getattr(material, "textures", [])
+            ]
+            pbr = rmv2_materials.build_material(
+                backend=backend,
+                name=name,
+                textures=mat_textures,
+                alpha_mode=settings.alpha_mode,
+                texture_root=str(opts.get("texture_root", "")),
+            )
+            backend.assign_material(node, pbr)
+
+        lod_nodes.append(node)
+        created_nodes.append(node)
+        stats["meshes"] += 1
+        stats["vertices"] += int(mesh_data.vertex_count)
+        stats["triangles"] += len(mesh_data.indices) // 3
+
+    for lod_index, lod in enumerate(lods):
+        lod_level = int(lod.lod_level if rmv.version >= 7 else lod_index)
+        if create_helpers:
+            lod_name = f"{root_layer_name}_lod{lod_index}"
             lod_node = scene_layout.new_lod(
                 backend,
                 root,
@@ -421,145 +578,144 @@ def import_file(
                 lod_values_set=True,
                 scale=scale,
             )
+            if explicit_layer and explicit_layer != stem:
+                backend.ensure_layer(lod_name, visible=True, parent_layer=root_layer_name)
+                backend.add_node_to_layer(lod_name, lod_node)
             lod_pairs.append((lod_level, lod_node))
-            stats["lods"] += 1
+            node_layer: str | None = lod_name
+        else:
+            lod_node = None
+            node_layer = explicit_layer
 
-            cloths: list[tuple[rf.RmvModel, Any]] = []
-            weighted: list[tuple[rf.ClothSkeleton, Any]] = []
-            ropes: list[tuple[rf.RopeGraph, Any]] = []
+        stats["lods"] += 1
+        lod_nodes: list[Any] = []
+        cloths: list[tuple[rf.RmvModel, Any]] = []
+        weighted: list[tuple[rf.ClothSkeleton, Any]] = []
+        ropes: list[tuple[rf.RopeGraph, Any]] = []
 
-            for mesh_index, model in enumerate(lod.models):
-                material = model.material
-                mesh_data = model.mesh
-                name = material.model_name or f"{stem}_mesh{mesh_index}"
-                if len(lods) > 1:
-                    name = f"{name}_lod{lod_index}"
+        if combine_lods:
+            combinable_entries = [
+                (idx, model)
+                for idx, model in enumerate(lod.models)
+                if _cloth_skeleton(model) is None
+                and _rope_graph(model) is None
+                and model.mesh.vertex_count > 0
+                and len(model.mesh.indices) >= 3
+            ]
+            combinable_idx_set = {idx for idx, _ in combinable_entries}
+            special_entries = [
+                (idx, model)
+                for idx, model in enumerate(lod.models)
+                if idx not in combinable_idx_set
+            ]
 
-                pivot_max = (
-                    np.array(math3d.game_to_max_v(material.pivot), dtype=np.float64)
-                    * scale
-                )
-                settings = _build_mesh_settings(model, material)
-
-                cloth_skel = _cloth_skeleton(model)
-                if cloth_skel is not None:
-                    c_skel_root = _build_cloth_skeleton(
-                        backend, f"{name}_skeleton", cloth_skel, scale, lod_node, lod_name
+            combined_name = f"{stem}_lod{lod_index + 1:02d}"
+            if combinable_entries:
+                parts: list[tuple[rf.RmvMeshData, np.ndarray, metadata.MeshSettings, int]] = []
+                sub_specs: list[tuple[int, str, list[tuple[int, str]], str]] = []
+                for sub_idx, (_orig_idx, model) in enumerate(combinable_entries):
+                    mat_id = sub_idx + 1
+                    material = model.material
+                    pivot_max = (
+                        np.array(math3d.game_to_max_v(material.pivot), dtype=np.float64)
+                        * scale
                     )
-                    node = mesh_build.build_mesh_node(
-                        backend=backend,
-                        name=name,
-                        mesh_data=mesh_data,
-                        version=rmv.version,
-                        scale=scale,
-                        pivot_max=pivot_max,
-                        settings=settings,
-                        parent=lod_node,
-                        layer_name=lod_name,
-                        skeleton_root=c_skel_root,
-                        warnings=warnings,
-                        create_smoothing_groups=create_smoothing_groups,
-                        import_explicit_normals=import_explicit_normals,
-                        import_as_editable_poly=import_as_editable_poly,
-                    )
-                    weighted.append((cloth_skel, c_skel_root))
-                elif (rope := _rope_graph(model)) is not None:
-                    rope_pos = math3d.game_to_max_points(rope.nodes["position"]) * scale
-                    rope_edges = np.stack([rope.links["i"], rope.links["j"]], axis=1)
-                    world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
-                    node = backend.create_rope_node(
-                        name=name,
-                        positions=rope_pos,
-                        edges=rope_edges,
-                        radius=float(rope.radius) * scale,
-                        world_mat4=world_mat4,
-                        parent=lod_node,
-                    )
-                    backend.add_node_to_layer(lod_name, node)
-                    metadata.write_mesh_settings(backend, node, settings)
-                    mesh_build.store_extra_attributes(
-                        backend,
-                        node,
-                        {
-                            "rope_inv_mass": rope.nodes["inv_mass"][:, None],
-                            "rope_u": rope.nodes["u"][:, None],
-                        },
-                    )
-                    ropes.append((rope, node))
-                elif not mesh_data.vertex_count:
-                    world_mat4 = math3d.compose_mat4([1.0, 0.0, 0.0, 0.0], pivot_max)
-                    node = backend.create_mesh_node(
-                        name=name,
-                        positions=np.zeros((0, 3), dtype=np.float32),
-                        tris=np.zeros((0, 3), dtype=np.int32),
-                        import_as_editable_poly=import_as_editable_poly,
-                        world_mat4=world_mat4,
-                        parent=lod_node,
-                    )
-                    backend.add_node_to_layer(lod_name, node)
-                    metadata.write_mesh_settings(backend, node, settings)
-                else:
-                    node = mesh_build.build_mesh_node(
-                        backend=backend,
-                        name=name,
-                        mesh_data=mesh_data,
-                        version=rmv.version,
-                        scale=scale,
-                        pivot_max=pivot_max,
-                        settings=settings,
-                        parent=lod_node,
-                        layer_name=lod_name,
-                        skeleton_root=None if attach_by_matrix_index else skel_root,
-                        warnings=warnings,
-                        create_smoothing_groups=create_smoothing_groups,
-                        import_explicit_normals=import_explicit_normals,
-                        import_as_editable_poly=import_as_editable_poly,
-                    )
-                    if model.material.material_id == rf.MAT_CLOTH:
-                        cloths.append((model, node))
-                    if (
-                        attach_by_matrix_index
-                        and int(getattr(material, "matrix_index", -1)) >= 0
-                        and not (
-                            mesh_data.bone_indices.size
-                            and np.any(mesh_data.bone_weights > 0.0)
-                        )
-                    ):
-                        bnode = bone_nodes_by_idx.get(int(material.matrix_index))
-                        if bnode is not None:
-                            skeleton.attach_rigid_to_bone(backend, node, bnode)
-
-                _store_collider(backend, node, material, scale, pivot_max)
-
-                if opts.get("build_materials", True):
+                    settings = _build_mesh_settings(model, material)
+                    sub_name = (material.model_name or "").strip() or f"{combined_name}_mat{mat_id}"
+                    parts.append((model.mesh, pivot_max, settings, mat_id))
                     mat_textures = [
                         (int(t), p) for t, p in getattr(material, "textures", [])
                     ]
-                    pbr = rmv2_materials.build_material(
+                    sub_specs.append((mat_id, sub_name, mat_textures, settings.alpha_mode))
+
+                node = mesh_build.build_combined_mesh_node(
+                    backend=backend,
+                    name=combined_name,
+                    parts=parts,
+                    version=rmv.version,
+                    scale=scale,
+                    parent=None,
+                    layer_name=node_layer,
+                    skeleton_root=None if attach_by_matrix_index else skel_root,
+                    warnings=warnings,
+                    create_smoothing_groups=create_smoothing_groups,
+                    import_explicit_normals=import_explicit_normals,
+                    import_as_editable_poly=import_as_editable_poly,
+                )
+                if len(combinable_entries) == 1:
+                    only_model = combinable_entries[0][1]
+                    only_mat = only_model.material
+                    only_pivot = parts[0][1]
+                    if only_mat.material_id == rf.MAT_CLOTH:
+                        cloths.append((only_model, node))
+                    if (
+                        attach_by_matrix_index
+                        and int(getattr(only_mat, "matrix_index", -1)) >= 0
+                        and not (
+                            only_model.mesh.bone_indices.size
+                            and np.any(only_model.mesh.bone_weights > 0.0)
+                        )
+                    ):
+                        bnode = bone_nodes_by_idx.get(int(only_mat.matrix_index))
+                        if bnode is not None:
+                            skeleton.attach_rigid_to_bone(backend, node, bnode)
+                    _store_collider(backend, node, only_mat, scale, only_pivot)
+
+                if opts.get("build_materials", True):
+                    mat = rmv2_materials.build_multi_sub_material(
                         backend=backend,
-                        name=name,
-                        textures=mat_textures,
-                        alpha_mode=settings.alpha_mode,
+                        name=combined_name,
+                        sub_specs=sub_specs,
                         texture_root=str(opts.get("texture_root", "")),
                     )
-                    backend.assign_material(node, pbr)
+                    backend.assign_material(node, mat)
 
+                lod_nodes.append(node)
+                created_nodes.append(node)
                 stats["meshes"] += 1
-                stats["vertices"] += int(mesh_data.vertex_count)
-                stats["triangles"] += len(mesh_data.indices) // 3
+                stats["vertices"] += sum(int(m.mesh.vertex_count) for _, m in combinable_entries)
+                stats["triangles"] += sum(len(m.mesh.indices) // 3 for _, m in combinable_entries)
 
-            _bind_cloths(backend, cloths, weighted)
-            for rope, rope_node in ropes:
-                _record_rope_attach_offsets(backend, rope_node, rope, lod.models)
+            for mesh_index, model in special_entries:
+                _import_individual_model(
+                    lod_index,
+                    mesh_index,
+                    model,
+                    parent_node=None,
+                    node_layer=node_layer,
+                    lod_nodes=lod_nodes,
+                    cloths=cloths,
+                    weighted=weighted,
+                    ropes=ropes,
+                )
+        else:
+            for mesh_index, model in enumerate(lod.models):
+                _import_individual_model(
+                    lod_index,
+                    mesh_index,
+                    model,
+                    parent_node=lod_node,
+                    node_layer=node_layer,
+                    lod_nodes=lod_nodes,
+                    cloths=cloths,
+                    weighted=weighted,
+                    ropes=ropes,
+                )
 
+        _bind_cloths(backend, cloths, weighted)
+        for rope, rope_node in ropes:
+            _record_rope_attach_offsets(backend, rope_node, rope, lod.models)
+        lod_mesh_groups.append((lod_level, lod_nodes))
+
+    if create_helpers:
         scene_layout.show_only_most_detailed_lod(backend, lod_pairs)
 
         if opts.get("create_attach_empties", False) and attach_points:
-            ap_group_name = f"{stem}_attach"
+            ap_group_name = f"{root_layer_name}_attach"
             ap_group = backend.create_dummy(
                 name=ap_group_name, parent=root, size=0.05 * scale
             )
-            backend.ensure_layer(ap_group_name, visible=True)
+            backend.ensure_layer(ap_group_name, visible=True, parent_layer=root_layer_name)
             backend.add_node_to_layer(ap_group_name, ap_group)
             for ap in attach_points:
                 ap_m4 = math3d.attach_matrix_game_to_max_mat4(ap.matrix, scale=scale)
@@ -574,5 +730,85 @@ def import_file(
                         bone_index=int(ap.bone_index), original_name=ap.name
                     ),
                 )
+    else:
+        scene_layout.show_only_most_detailed_lod_nodes(backend, lod_mesh_groups)
 
     return root, stats, warnings
+
+
+def import_file(
+    backend: MaxSceneBackend | None,
+    filepath: str,
+    options: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any], list[str]]:
+    """Import one `.rigid_model_v2` (v1-v3, v5-v8) file into 3ds Max.
+
+    Returns `(root_node_or_None, stats, warnings)`.
+    """
+    if backend is None:
+        backend = get_default_backend()
+    opts = dict(options or {})
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    with backend.undo_block(f"Import Total War RMV2 ({stem})"):
+        return _import_single_rmv2(backend, filepath, opts)
+
+
+def import_files(
+    backend: MaxSceneBackend | None,
+    filepaths: list[str] | tuple[str, ...],
+    options: dict[str, Any] | None = None,
+) -> tuple[list[Any], dict[str, Any], list[str]]:
+    """Import one or more `.rigid_model_v2` files into 3ds Max.
+
+    When multiple files are imported, each file is placed onto its own layer
+    named after its filename stem (with LOD sub-layers nested when Helper
+    hierarchy creation is enabled).
+    """
+    if backend is None:
+        backend = get_default_backend()
+    paths = [str(p).strip() for p in filepaths if str(p).strip()]
+    if not paths:
+        raise Rmv2ImportError("No .rigid_model_v2 file paths provided.")
+
+    opts = dict(options or {})
+    if len(paths) == 1:
+        root, stats, warns = import_file(backend, paths[0], opts)
+        roots = [root] if root is not None else []
+        out_stats = dict(stats)
+        out_stats["files"] = 1
+        return roots, out_stats, warns
+
+    all_roots: list[Any] = []
+    all_nodes: list[Any] = []
+    all_warnings: list[str] = []
+    agg_stats: dict[str, Any] = {
+        "files": len(paths),
+        "lods": 0,
+        "meshes": 0,
+        "vertices": 0,
+        "triangles": 0,
+        "nodes": all_nodes,
+    }
+    used_layers: dict[str, int] = {}
+
+    with backend.undo_block(f"Import {len(paths)} Total War RMV2 files"):
+        for fp in paths:
+            base_stem = os.path.splitext(os.path.basename(fp))[0] or "model"
+            count = used_layers.get(base_stem, 0) + 1
+            used_layers[base_stem] = count
+            file_layer = base_stem if count == 1 else f"{base_stem}_{count}"
+
+            root, stats, warns = _import_single_rmv2(
+                backend, fp, opts, target_layer=file_layer
+            )
+            if root is not None:
+                all_roots.append(root)
+            all_nodes.extend(stats.get("nodes", []))
+            agg_stats["lods"] += int(stats.get("lods", 0))
+            agg_stats["meshes"] += int(stats.get("meshes", 0))
+            agg_stats["vertices"] += int(stats.get("vertices", 0))
+            agg_stats["triangles"] += int(stats.get("triangles", 0))
+            for w in warns:
+                all_warnings.append(f"{os.path.basename(fp)}: {w}")
+
+    return all_roots, agg_stats, all_warnings

@@ -34,15 +34,15 @@ def build_arm_mesh_node(
     *,
     name: str,
     scale: float,
-    parent: Any,
-    layer_name: str,
+    parent: Any | None,
+    layer_name: str | None,
     container: str = "ARM",
     is_first: bool = False,
     bounding_box: tuple[float, ...] | None = None,
     options: dict[str, Any] | None = None,
     bone_nodes: dict[int, Any] | None = None,
 ) -> Any:
-    """Create a 3ds Max Editable_Mesh for one decoded `ArmMesh`."""
+    """Create a 3ds Max Editable_Mesh (or Editable_Poly) for one decoded `ArmMesh`."""
     opts = dict(options or {})
     n = int(arm_mesh.vertex_count)
     tris = np.asarray(arm_mesh.indices, dtype=np.int64)
@@ -78,7 +78,8 @@ def build_arm_mesh_node(
         world_mat4=world_mat4,
         parent=parent,
     )
-    backend.add_node_to_layer(layer_name, node)
+    if layer_name:
+        backend.add_node_to_layer(layer_name, node)
 
     textures = [
         metadata.TextureSlot.from_int(
@@ -108,7 +109,7 @@ def build_arm_mesh_node(
         textures_initialized=True,
         shader_params=metadata.params_from_tw(arm_mesh.float_params, arm_mesh.vec4_params),
         shader_params_initialized=True,
-        assigned_lod_name=layer_name,
+        assigned_lod_name=layer_name or "",
         extra_json=json.dumps(extra),
     )
     metadata.write_mesh_settings(backend, node, settings)
@@ -148,6 +149,7 @@ def import_arm_file(
         backend = get_default_backend()
     opts = dict(options or {})
     warn_list = warnings if warnings is not None else []
+    create_helpers = bool(opts.get("create_helpers", True))
 
     if is_rigid is None:
         is_rigid = arm.bounding_box is not None or (
@@ -161,24 +163,31 @@ def import_arm_file(
         bool(opts.get("auto_unit_scale", True)),
     )
 
+    created_nodes: list[Any] = []
     with backend.undo_block(f"Import Total War {container} ({stem})"):
         skel_root = None
         if not is_rigid and opts.get("attach_skeleton", True):
             skel_root = skeleton.find_context_skeleton(backend)
 
-        root = scene_layout.new_root(backend, stem, version=8, scale=scale)
-        rs = metadata.read_root_settings(backend, root) or metadata.RootSettings()
-        rs.container = container
-        rs.arm_version = int(arm.version)
-        if skel_root is not None:
-            scene_layout.adopt_skeleton(backend, root, skel_root)
-            ss = metadata.read_skeleton_settings(backend, skel_root)
-            if ss is not None and ss.skeleton_name:
-                rs.skeleton_name = ss.skeleton_name
-        metadata.write_root_settings(backend, root, rs)
+        if create_helpers:
+            root = scene_layout.new_root(backend, stem, version=8, scale=scale)
+            rs = metadata.read_root_settings(backend, root) or metadata.RootSettings()
+            rs.container = container
+            rs.arm_version = int(arm.version)
+            if skel_root is not None:
+                scene_layout.adopt_skeleton(backend, root, skel_root)
+                ss = metadata.read_skeleton_settings(backend, skel_root)
+                if ss is not None and ss.skeleton_name:
+                    rs.skeleton_name = ss.skeleton_name
+            metadata.write_root_settings(backend, root, rs)
 
-        lod_name = f"{stem}_lod0"
-        lod_node = scene_layout.new_lod(backend, root, lod_name, level=0, scale=scale)
+            lod_name: str | None = f"{stem}_lod0"
+            lod_node = scene_layout.new_lod(backend, root, lod_name, level=0, scale=scale)
+        else:
+            root = None
+            lod_name = None
+            lod_node = None
+
         bone_nodes = (
             skeleton.bone_nodes_by_index(backend, skel_root)
             if skel_root is not None
@@ -189,7 +198,7 @@ def import_arm_file(
         total_tris = 0
         for idx, arm_mesh in enumerate(arm.meshes):
             part_name = f"{stem}_{idx}"
-            build_arm_mesh_node(
+            node = build_arm_mesh_node(
                 backend,
                 arm_mesh,
                 name=part_name,
@@ -202,6 +211,7 @@ def import_arm_file(
                 options=opts,
                 bone_nodes=bone_nodes,
             )
+            created_nodes.append(node)
             total_verts += int(arm_mesh.vertex_count)
             total_tris += len(arm_mesh.indices) // 3
 
@@ -211,6 +221,7 @@ def import_arm_file(
         "triangles": total_tris,
         "version": int(arm.version),
         "container": container,
+        "nodes": created_nodes,
     }
     return root, stats, warn_list
 
