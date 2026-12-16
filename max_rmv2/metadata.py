@@ -40,9 +40,9 @@ RMV2_VERSION_ITEMS: list[tuple[int, str, str]] = [
     (6, "v6 (Attila / Thrones of Britannia)", "RMV2 v6 — Attila & Thrones of Britannia"),
     (5, "v5 (Rome 2)", "RMV2 v5 — Total War: Rome II (UTF-16 strings)"),
     (3, "v3 (Rome 2 UI / Shogun 2)", "RMV2 v3 — Shogun 2 material layout (also used for Rome II 3D UI)"),
-    (2, "v2 (Shogun 2)", "RMV2 v2 — Shogun 2 standard model & grass layout"),
-    (1, "v1 (Shogun 2)", "RMV2 v1 — Early Shogun 2 model layout (no shader name in material)"),
-    (0, "v0 (Early Shogun 2 / Empire)", "RMV2 v0 — Early Shogun 2 / Empire layout (no model metadata block or shader name)"),
+    (2, "v2 (Shogun 2)", "RMV2 v2 — Shogun 2 standard models, grass & trees/billboards"),
+    (1, "v1 (Shogun 2)", "RMV2 v1 — Early Shogun 2 models, shrubs, props & legacy .tree_mesh (no shader name in material)"),
+    (0, "v0 (Early Shogun 2 / Empire)", "RMV2 v0 — Early Shogun 2 / Empire layout, grass & burned decals (no model metadata block or shader name)"),
 ]
 
 ARM_VERSION_ITEMS: list[tuple[int, str, str]] = [
@@ -98,6 +98,9 @@ VERTEX_FORMAT_ITEMS = [
     ("S2_STATIC_FLOAT", "Shogun 2 Static (float)", "Static with full float32 positions and UVs (44 bytes)"),
     ("S2_BOW_WAVE", "Shogun 2 Bow Wave", "Ship bow wave layout (24 bytes)"),
     ("S2_GRASS", "Shogun 2 Grass", "Shogun 2 ground-clutter grass (material_type=3): half4 pos, float2 UV, BGRA lighting normal, face normal & wind-alpha colour (28 bytes)"),
+    ("S2_TREE_V3", "Shogun 2 Tree (v3, 60B)", "Shogun 2 tree branch (43) / leaf canopy (44): float16 dual bone positions, TBN, UV, blend weights & wind-alpha colour (60 bytes)"),
+    ("S2_TREE_LEGACY", "Shogun 2 Tree Legacy (52B)", "Shogun 2 legacy .tree_mesh, shrub, or burned decal (19/20/7): float16 position, TBN, UV, weights & wind-alpha colour (52 bytes)"),
+    ("S2_TREE_BILLBOARD", "Shogun 2 Tree Billboard (28B)", "Shogun 2 distant tree 4-strip billboard atlas (matType 8): float16 position, camera-space normal, UV & colour (28 bytes)"),
     (VMPF_SKINNED, "VMPF Skinned", "Shogun 2 unit part skinned to up to 2 skeleton bones (vertices stored bone-local)"),
     (VMPF_RIGID, "VMPF Rigid", "Shogun 2 rigid/named variant part (64-byte unskinned vertex)"),
 ]
@@ -154,6 +157,24 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "auto_lods": "Automatically decimate LOD0 into coarse LOD levels during export using the Model Root's LOD rules.",
     "auto_lod_count": "Number of LOD levels to generate when Auto-Generate LODs is enabled.",
     "write_attach_points": "Include attachment points stored on the model root when exporting RMV2 weighted materials.",
+    "write_tree_collision": (
+        "Write companion <name>.rigid_model_v2.collision (CLSN v1) alongside exported "
+        "Shogun 2 tree files when tree collision data is configured on the Model Root."
+    ),
+    "tree_collision_enabled": (
+        "Enable companion 48-byte .rigid_model_v2.collision (CLSN v1) cylindrical trunk "
+        "collider export for this Shogun 2 tree Root helper."
+    ),
+    "tree_collision_center": (
+        "Cylindrical trunk collider center (cx, cy, cz) in Total War game metres (Y-up)."
+    ),
+    "tree_collision_radius": (
+        "Cylindrical trunk collision radius in Total War game metres."
+    ),
+    "s2_bone1_pivot": (
+        "Shogun 2 tree Bone 1 upper-trunk/canopy pivot offset (M1 translation in game metres, Y-up) "
+        "stored inside branch (43/19) and leaf (44/20) material headers."
+    ),
     "anim_mode": "Choose between auto-detecting skeleton vs. animation, creating a new skeleton hierarchy, or applying keys to an existing skeleton.",
     "anim_export_mode": "Export the full timeline animation frame range, or export a 2-frame static bind pose matching CA skeleton files.",
     "anim_import_animation": "Also key animation frames on frame 0+ when importing a file detected as a bind-pose skeleton.",
@@ -168,7 +189,9 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "vertex_format": "Vertex buffer layout and bone influence count for this mesh.",
     "material_id": (
         "CA ModelMaterialEnum shader/material identifier (RMV2 v5+ weighted materials, "
-        "or Shogun 2 materials such as 'shogun2_grass (3)')."
+        "or Shogun 2 materials such as 'shogun2_grass (3)', 'shogun2_tree_branch (43)', "
+        "'shogun2_tree_leaf (44)', 'shogun2_tree_billboard (8)', 'shogun2_tree_branch_legacy (19)', "
+        "'shogun2_tree_leaf_legacy (20)', 'shogun2_tree_decal (7)')."
     ),
     "material_id_raw": "Numeric ModelMaterialEnum value used when Material ID is set to Other (raw id).",
     "alpha_mode": "Alpha blending/cutout int parameter (INT_PARAM_ALPHA) written on RMV2 v5+ weighted materials.",
@@ -180,8 +203,8 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "parent_matrix_index": "Optional parent bone/matrix index in RMV2 v5+ materials (-1 if none).",
     "textures": (
         "Texture paths written into the material's texture slots "
-        "(Shogun 2 grass uses the base stem without _<season>_diffuse.dds, "
-        "e.g. 'battleterrain/vegetation/climate/japan_deciduous/grass/grass')."
+        "(Shogun 2 grass and trees use the base stem without _<season>_diffuse.dds or _normal.dds, "
+        "e.g. 'battleterrain/vegetation/climate/japan_lowland/trees/oak')."
     ),
     "shader_params": "Named float and vec4 material shader parameters (used by ARM v4+, Rigid v4+, VMPF, and VWM v1).",
     "material_names": "Material set names stored in VMPF trailers (v3) or per-part headers (VMPF Rigid).",
@@ -215,6 +238,9 @@ VERTEX_FORMAT_TO_INT = {
     "S2_STATIC_FLOAT": rf.VF_S2_STATIC_FLOAT,
     "S2_BOW_WAVE": rf.VF_S2_BOW_WAVE,
     "S2_GRASS": rf.VF_S2_GRASS,
+    "S2_TREE_V3": rf.VF_S2_TREE_V3,
+    "S2_TREE_LEGACY": rf.VF_S2_TREE_LEGACY,
+    "S2_TREE_BILLBOARD": rf.VF_S2_TREE_BILLBOARD,
 }
 VERTEX_FORMAT_FROM_INT = {v: k for k, v in VERTEX_FORMAT_TO_INT.items()}
 
@@ -380,6 +406,15 @@ class ShaderParam(_JsonMixin):
         )
 
 
+def _float_vec3(raw: Any, default: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> list[float]:
+    if not isinstance(raw, (list, tuple)) or len(raw) < 3:
+        return [float(v) for v in default]
+    try:
+        return [float(raw[0]), float(raw[1]), float(raw[2])]
+    except (TypeError, ValueError):
+        return [float(v) for v in default]
+
+
 @dataclass
 class RootSettings(_JsonMixin):
     is_rmv2_root: bool = True
@@ -395,6 +430,11 @@ class RootSettings(_JsonMixin):
     shader_params_initialized: bool = False
     material_names: list[str] = field(default_factory=list)
     has_attachment: bool = False
+    has_tree_collision: bool = False
+    tree_collision_center: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    tree_collision_radius: float = 0.25
+    tree_collision_bbox_min: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    tree_collision_bbox_max: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     node_kind: str = "ROOT"
 
     @classmethod
@@ -422,6 +462,11 @@ class RootSettings(_JsonMixin):
             shader_params_initialized=bool(data.get("shader_params_initialized", False)),
             material_names=[str(m) for m in data.get("material_names", [])],
             has_attachment=bool(data.get("has_attachment", False)),
+            has_tree_collision=bool(data.get("has_tree_collision", False)),
+            tree_collision_center=_float_vec3(data.get("tree_collision_center")),
+            tree_collision_radius=float(data.get("tree_collision_radius", 0.25)),
+            tree_collision_bbox_min=_float_vec3(data.get("tree_collision_bbox_min")),
+            tree_collision_bbox_max=_float_vec3(data.get("tree_collision_bbox_max")),
             node_kind=str(data.get("node_kind", "ROOT")),
         )
 
@@ -659,6 +704,22 @@ def ensure_default_params(settings: RootSettings | MeshSettings) -> None:
     settings.shader_params_initialized = True
 
 
+def resolved_shogun2_material_id(settings: MeshSettings | None) -> int | None:
+    """Resolve explicit Shogun 2 grass/tree material ID or infer from S2 vertex format."""
+    if settings is None:
+        return None
+    if settings.material_id == "OTHER":
+        return int(settings.material_id_raw)
+    if settings.material_id != "AUTO" and settings.material_id in rf.MATERIAL_IDS:
+        return int(rf.MATERIAL_IDS[settings.material_id])
+    return {
+        "S2_GRASS": rf.MAT_S2_GRASS,
+        "S2_TREE_V3": rf.MAT_S2_TREE_BRANCH,
+        "S2_TREE_LEGACY": rf.MAT_S2_TREE_BRANCH_LEGACY,
+        "S2_TREE_BILLBOARD": rf.MAT_S2_TREE_BILLBOARD,
+    }.get(settings.vertex_format)
+
+
 def is_shogun2_grass_settings(settings: MeshSettings | None) -> bool:
     """Return True when `settings` configures a Shogun 2 grass shader/vertex layout."""
     if settings is None:
@@ -668,6 +729,16 @@ def is_shogun2_grass_settings(settings: MeshSettings | None) -> bool:
     if settings.material_id == "OTHER" and int(settings.material_id_raw) == rf.MAT_S2_GRASS:
         return True
     return settings.vertex_format == "S2_GRASS"
+
+
+def is_shogun2_vegetation_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` configures a Shogun 2 tree, shrub, prop, decal, or billboard."""
+    if settings is None:
+        return False
+    mid = resolved_shogun2_material_id(settings)
+    if mid is not None and mid in rf.S2_TREE_MATERIAL_IDS:
+        return True
+    return settings.vertex_format in ("S2_TREE_V3", "S2_TREE_LEGACY", "S2_TREE_BILLBOARD")
 
 
 def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> None:
@@ -688,17 +759,32 @@ def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> 
                 settings.textures.append(TextureSlot.from_int(tid, ""))
         settings.textures_initialized = True
         return
-    if c == "RMV2" and is_shogun2_grass_settings(settings):
-        present = {slot.type_as_int() for slot in settings.textures}
-        if rf.TEXTURE_TYPE_DIFFUSE not in present:
-            settings.textures.append(
-                TextureSlot.from_int(
-                    rf.TEXTURE_TYPE_DIFFUSE,
-                    "battleterrain/vegetation/climate/japan_deciduous/grass/grass",
+    if c == "RMV2":
+        if is_shogun2_grass_settings(settings):
+            present = {slot.type_as_int() for slot in settings.textures}
+            if rf.TEXTURE_TYPE_DIFFUSE not in present:
+                settings.textures.append(
+                    TextureSlot.from_int(
+                        rf.TEXTURE_TYPE_DIFFUSE,
+                        "battleterrain/vegetation/climate/japan_deciduous/grass/grass",
+                    )
                 )
+            settings.textures_initialized = True
+            return
+        if is_shogun2_vegetation_settings(settings):
+            s2_mid = resolved_shogun2_material_id(settings)
+            default_stem = (
+                "battleterrain/vegetation/climate/japan_lowland/trees/oak_a_billboard"
+                if s2_mid == rf.MAT_S2_TREE_BILLBOARD
+                else "battleterrain/vegetation/climate/japan_lowland/trees/oak"
             )
-        settings.textures_initialized = True
-        return
+            present = {slot.type_as_int() for slot in settings.textures}
+            if rf.TEXTURE_TYPE_DIFFUSE not in present:
+                settings.textures.append(
+                    TextureSlot.from_int(rf.TEXTURE_TYPE_DIFFUSE, default_stem)
+                )
+            settings.textures_initialized = True
+            return
     present = {slot.type_as_int() for slot in settings.textures}
     for ttype, path in DEFAULT_TEXTURES.items():
         if ttype not in present:

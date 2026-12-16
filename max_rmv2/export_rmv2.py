@@ -24,6 +24,9 @@ _SHOGUN2_WRITABLE_FORMATS = (
     rf.VF_S2_POSITION_UV,
     rf.VF_S2_BOW_WAVE,
     rf.VF_S2_GRASS,
+    rf.VF_S2_TREE_V3,
+    rf.VF_S2_TREE_LEGACY,
+    rf.VF_S2_TREE_BILLBOARD,
     rf.VF_VEGETATION,
 )
 
@@ -339,10 +342,56 @@ def _gather_weights(
     return indices, weights
 
 
-def _is_s2_grass_material(settings: metadata.MeshSettings) -> bool:
-    if settings.material_id == "shogun2_grass":
-        return True
-    return settings.material_id == "OTHER" and int(settings.material_id_raw) == rf.MAT_S2_GRASS
+_S2_MAT_REQUIRED_FMT: dict[int, int] = {
+    rf.MAT_S2_GRASS: rf.VF_S2_GRASS,
+    rf.MAT_S2_TREE_BRANCH: rf.VF_S2_TREE_V3,
+    rf.MAT_S2_TREE_LEAF: rf.VF_S2_TREE_V3,
+    rf.MAT_S2_TREE_BRANCH_LEGACY: rf.VF_S2_TREE_LEGACY,
+    rf.MAT_S2_TREE_LEAF_LEGACY: rf.VF_S2_TREE_LEGACY,
+    rf.MAT_S2_TREE_DECAL: rf.VF_S2_TREE_LEGACY,
+    rf.MAT_S2_TREE_BILLBOARD: rf.VF_S2_TREE_BILLBOARD,
+}
+_S2_FMT_DEFAULT_MAT: dict[int, int] = {
+    rf.VF_S2_GRASS: rf.MAT_S2_GRASS,
+    rf.VF_S2_TREE_V3: rf.MAT_S2_TREE_BRANCH,
+    rf.VF_S2_TREE_LEGACY: rf.MAT_S2_TREE_BRANCH_LEGACY,
+    rf.VF_S2_TREE_BILLBOARD: rf.MAT_S2_TREE_BILLBOARD,
+}
+_S2_FMT_ALLOWED_MATS: dict[int, tuple[int, ...]] = {
+    rf.VF_S2_GRASS: (rf.MAT_S2_GRASS,),
+    rf.VF_S2_TREE_V3: (rf.MAT_S2_TREE_BRANCH, rf.MAT_S2_TREE_LEAF),
+    rf.VF_S2_TREE_LEGACY: (
+        rf.MAT_S2_TREE_BRANCH_LEGACY,
+        rf.MAT_S2_TREE_LEAF_LEGACY,
+        rf.MAT_S2_TREE_DECAL,
+    ),
+    rf.VF_S2_TREE_BILLBOARD: (rf.MAT_S2_TREE_BILLBOARD,),
+}
+
+
+def _configured_s2_material_id(settings: metadata.MeshSettings) -> int | None:
+    if settings.material_id == "OTHER":
+        return int(settings.material_id_raw)
+    if settings.material_id != "AUTO" and settings.material_id in rf.MATERIAL_IDS:
+        return int(rf.MATERIAL_IDS[settings.material_id])
+    return None
+
+
+def _parse_s2_bone_matrices(
+    extra: dict[str, Any],
+) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+    raw = extra.get("s2_bone_matrices")
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    mats: list[tuple[float, ...]] = []
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) < 12:
+            return None
+        try:
+            mats.append(tuple(float(v) for v in row[:12]))
+        except (TypeError, ValueError):
+            return None
+    return mats[0], mats[1]
 
 
 def _resolve_vertex_format(
@@ -355,19 +404,21 @@ def _resolve_vertex_format(
 ) -> int:
     choice = format_override or settings.vertex_format
     if int(version) in rf.SHOGUN2_VERSIONS:
-        is_grass_mat = _is_s2_grass_material(settings)
+        cfg_mid = _configured_s2_material_id(settings)
+        req_fmt = _S2_MAT_REQUIRED_FMT.get(cfg_mid) if cfg_mid is not None else None
         if choice == "AUTO":
-            return rf.VF_S2_GRASS if is_grass_mat else rf.VF_S2_STATIC_NO_UV2
+            return req_fmt if req_fmt is not None else rf.VF_S2_STATIC_NO_UV2
         fmt = metadata.VERTEX_FORMAT_TO_INT.get(
-            choice, rf.VF_S2_GRASS if is_grass_mat else rf.VF_S2_STATIC_NO_UV2
+            choice, req_fmt if req_fmt is not None else rf.VF_S2_STATIC_NO_UV2
         )
-        if is_grass_mat and fmt != rf.VF_S2_GRASS:
+        if req_fmt is not None and fmt != req_fmt:
             if format_override is None:
                 warnings.append(
-                    f"{obj_name}: Shogun 2 Grass (material_type=3) requires the 28-byte "
-                    "Shogun2_Grass vertex format; exporting as S2_GRASS"
+                    f"{obj_name}: Shogun 2 material_type={cfg_mid} requires "
+                    f"{rf.VERTEX_FORMAT_NAMES.get(req_fmt, req_fmt)}; exporting as "
+                    f"{rf.VERTEX_FORMAT_NAMES.get(req_fmt, req_fmt)}"
                 )
-            return rf.VF_S2_GRASS
+            return req_fmt
         if fmt not in _SHOGUN2_WRITABLE_FORMATS:
             warnings.append(
                 f"{obj_name}: format {choice} is not supported in Shogun 2 RMV2 v{version}; "
@@ -403,26 +454,35 @@ def _shogun2_material_from_settings(
     if settings.material_id == "OTHER":
         mid = int(settings.material_id_raw)
     elif settings.material_id == "AUTO":
-        mid = rf.MAT_S2_GRASS if fmt == rf.VF_S2_GRASS else 21
+        mid = _S2_FMT_DEFAULT_MAT.get(fmt, 21)
     else:
         mid = rf.MATERIAL_IDS.get(settings.material_id, 21)
 
-    if fmt == rf.VF_S2_GRASS and mid != rf.MAT_S2_GRASS:
+    allowed_mids = _S2_FMT_ALLOWED_MATS.get(fmt)
+    if allowed_mids is not None and mid not in allowed_mids:
+        target_mid = _S2_FMT_DEFAULT_MAT[fmt]
         if warnings is not None:
             warnings.append(
-                f"{obj_name}: Shogun2_Grass vertex format requires material_type=3 "
-                f"(shogun2_grass); writing material_type=3 instead of {mid}"
+                f"{obj_name}: {rf.VERTEX_FORMAT_NAMES.get(fmt, fmt)} vertex format requires "
+                f"material_type in {allowed_mids}; writing material_type={target_mid} instead of {mid}"
             )
-        mid = rf.MAT_S2_GRASS
+        mid = target_mid
 
     clean_name = utils.strip_numeric_suffix(obj_name)
     model_name = (settings.model_name or clean_name)[:31]
     shader_name = settings.shader_name or "rigid_default"
     tex_paths = [slot.path for slot in settings.textures]
 
-    if mid == rf.MAT_S2_GRASS:
+    if mid == rf.MAT_S2_GRASS or mid in rf.S2_TREE_MATERIAL_IDS:
+        bone_matrices = (
+            _parse_s2_bone_matrices(extra)
+            if mid in rf.S2_TREE_MATRIX_MATERIAL_IDS
+            else None
+        )
         expected_size = (
-            (rf._S2_STR32 + rf._S2_STR256) if version >= 2 else rf._S2_STR256
+            (rf._S2_STR32 if version >= 2 else 0)
+            + rf._S2_STR256
+            + (96 if mid in rf.S2_TREE_MATRIX_MATERIAL_IDS else 0)
         )
         raw_hex = extra.get("s2_raw")
         if raw_hex:
@@ -430,23 +490,29 @@ def _shogun2_material_from_settings(
                 raw_b = bytes.fromhex(str(raw_hex))
                 if len(raw_b) == expected_size:
                     mat = rf.Shogun2Material.parse(raw_b, 0, mid, version, len(raw_b))
-                    mat.vertex_format = rf.VF_S2_GRASS
+                    mat.vertex_format = fmt
                     if version >= 2:
                         mat.shader_name = shader_name
                     if mat.texture_paths:
                         mat.texture_paths[0] = tex_paths[0] if tex_paths else ""
+                    if (
+                        bone_matrices is not None
+                        and mid in rf.S2_TREE_MATRIX_MATERIAL_IDS
+                    ):
+                        mat.bone_matrices = bone_matrices
                     return mat
             except (ValueError, rf.RmvFormatError):
                 pass
         mat = rf.Shogun2Material.build(
             version=version,
-            material_id=rf.MAT_S2_GRASS,
+            material_id=mid,
             shader_name=shader_name,
             texture_paths=tuple(tex_paths),
             bone_index=None,
             texture_slots=1,
+            bone_matrices=bone_matrices,
         )
-        mat.vertex_format = rf.VF_S2_GRASS
+        mat.vertex_format = fmt
         return mat
 
     bone_idx = skeleton.resolve_matrix_index(backend, obj, settings)
@@ -1307,6 +1373,88 @@ def _build_s2_grass_mesh(
     return mesh
 
 
+def _build_s2_tree_mesh(
+    backend: MaxSceneBackend,
+    obj: Any,
+    extracted: dict[str, Any],
+    material_id: int,
+    obj_name: str,
+) -> rf.RmvMeshData:
+    """Build unshared Shogun 2 vegetation geometry (`VF_S2_TREE_V3` / `VF_S2_TREE_LEGACY`).
+
+    Emits unshared per-triangle corners (`index[k] == k`) so duplicate
+    back-to-back leaf cards (`CULL_BACK`) and shared outward spherical normals
+    are preserved intact. Unpainted scratch meshes default RGBA to `(1, 1, 1, 0)`
+    (neutral RGB tint with zero wind sway until Vertex Alpha channel -2 is painted).
+    """
+    tri_loops = np.asarray(extracted["tri_loops"], dtype=np.int32).reshape(-1, 3)
+    if not extracted["mirrored"]:
+        tri_loops = utils.reverse_winding(tri_loops)
+    flat_loops = tri_loops.ravel()
+    vcount = len(flat_loops)
+    if vcount > 65536:
+        raise ExportError(
+            f"{obj_name}: {vcount} Shogun 2 vegetation corner vertices exceeds "
+            "the 16-bit index limit (65536)"
+        )
+
+    src_vidx = extracted["loop_vidx"][flat_loops]
+    pos_g = np.asarray(extracted["positions_game"][src_vidx], dtype=np.float32)
+    normals_g = utils.normalize_rows(
+        np.asarray(extracted["normals_g"][flat_loops], dtype=np.float64),
+        fallback=(0.0, 1.0, 0.0),
+    ).astype(np.float32)
+    tangents_g = utils.normalize_rows(
+        np.asarray(extracted["tangents_g"][flat_loops], dtype=np.float64),
+        fallback=(1.0, 0.0, 0.0),
+    ).astype(np.float32)
+    binormals_g = utils.normalize_rows(
+        np.asarray(extracted["binormals_g"][flat_loops], dtype=np.float64),
+        fallback=(0.0, 1.0, 0.0),
+    ).astype(np.float32)
+    uv0_g = np.asarray(extracted["uv0_g"][flat_loops], dtype=np.float32)
+
+    if extracted.get("has_colours", True):
+        colours_g = np.clip(
+            np.asarray(extracted["colours"][flat_loops], dtype=np.float32), 0.0, 1.0
+        )
+    else:
+        colours_g = np.tile(
+            np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float32), (vcount, 1)
+        )
+
+    nv_src = int(extracted["nv"])
+    wb_default_row = (
+        np.array([0.0, 1.0, 2.0, 0.0], dtype=np.float32)
+        if int(material_id) in (rf.MAT_S2_TREE_LEAF, rf.MAT_S2_TREE_LEAF_LEGACY)
+        else np.array([1.0, 0.0, 1.0, 2.0], dtype=np.float32)
+    )
+    wb_stored = mesh_build.load_extra_attributes(
+        backend, obj, {"weights_and_bone": 4}
+    ).get("weights_and_bone")
+    if wb_stored is not None and len(wb_stored) == nv_src and nv_src > 0:
+        wb_out = np.asarray(wb_stored[src_vidx], dtype=np.float32)
+    elif (
+        wb_stored is not None
+        and len(wb_stored) > 0
+        and np.allclose(wb_stored, wb_stored[0], atol=1e-4)
+    ):
+        wb_out = np.tile(np.asarray(wb_stored[0], dtype=np.float32), (vcount, 1))
+    else:
+        wb_out = np.tile(wb_default_row, (vcount, 1))
+
+    mesh = rf.RmvMeshData.empty(vcount, 0)
+    mesh.positions = pos_g
+    mesh.normals = normals_g
+    mesh.tangents = tangents_g
+    mesh.binormals = binormals_g
+    mesh.uv0 = uv0_g
+    mesh.colours = colours_g
+    mesh.extras["weights_and_bone"] = wb_out
+    mesh.indices = np.arange(vcount, dtype=np.uint16)
+    return mesh
+
+
 def build_model(
     backend: MaxSceneBackend,
     obj: Any,
@@ -1377,7 +1525,17 @@ def build_model(
 
     if fmt == rf.VF_S2_GRASS:
         mesh = _build_s2_grass_mesh(extracted, obj_name)
+    elif fmt in (rf.VF_S2_TREE_V3, rf.VF_S2_TREE_LEGACY):
+        resolved_mid = _configured_s2_material_id(settings) or _S2_FMT_DEFAULT_MAT.get(
+            fmt, rf.MAT_S2_TREE_BRANCH
+        )
+        mesh = _build_s2_tree_mesh(backend, obj, extracted, resolved_mid, obj_name)
     else:
+        weld_colours = (
+            np.zeros((int(extracted["nl"]), 4), dtype=np.float32)
+            if (fmt == rf.VF_S2_TREE_BILLBOARD and not extracted.get("has_colours", True))
+            else extracted["colours"]
+        )
         welded = weld_loops(
             extracted["loop_vidx"],
             extracted["tri_loops"],
@@ -1386,9 +1544,10 @@ def build_model(
             extracted["binormals_g"],
             extracted["uv0_g"],
             extracted["uv1_g"],
-            extracted["colours"],
+            weld_colours,
             extracted["mirrored"],
-            quantize_half_uv=fmt not in (rf.VF_S2_STATIC_FLOAT, rf.VF_GRASS),
+            quantize_half_uv=fmt
+            not in (rf.VF_S2_STATIC_FLOAT, rf.VF_GRASS, rf.VF_S2_TREE_BILLBOARD),
             max_vertices=65536,
             obj_name=obj_name,
         )
@@ -1407,7 +1566,8 @@ def build_model(
         layout = rf.extra_channels(fmt)
         if layout:
             for key, values in mesh_build.load_extra_attributes(backend, obj, layout).items():
-                mesh.extras[key] = values[src_vidx]
+                if len(values) == nv:
+                    mesh.extras[key] = values[src_vidx]
 
         if k:
             mesh.bone_indices = vert_bone_idx[src_vidx]
@@ -1536,7 +1696,68 @@ def _export_lods(
         "vertices": sum(m.mesh.vertex_count for lod in rmv.lods for m in lod.models),
         "triangles": sum(len(m.mesh.indices) // 3 for lod in rmv.lods for m in lod.models),
         "bytes": len(blob),
+        "collision_bytes": 0,
     }
+
+    should_write_collision = (
+        version in rf.SHOGUN2_VERSIONS
+        and bool(options.get("write_tree_collision", True))
+        and (
+            bool(options.get("force_tree_collision", False))
+            or (
+                rs is not None
+                and bool(rs.has_tree_collision)
+                and not filepath.lower().endswith(".tree_mesh")
+            )
+        )
+    )
+    if should_write_collision:
+        all_mins: list[tuple[float, float, float]] = []
+        all_maxs: list[tuple[float, float, float]] = []
+        for lod in rmv.lods:
+            for model in lod.models:
+                if model.mesh.vertex_count > 0:
+                    bmin, bmax = model.computed_bbox()
+                    all_mins.append(bmin)
+                    all_maxs.append(bmax)
+        if all_mins:
+            union_min = tuple(float(v) for v in np.min(all_mins, axis=0))
+            union_max = tuple(float(v) for v in np.max(all_maxs, axis=0))
+        else:
+            union_min = (0.0, 0.0, 0.0)
+            union_max = (0.0, 0.0, 0.0)
+
+        if (
+            rs is not None
+            and rs.has_tree_collision
+            and all_mins
+            and np.allclose(rs.tree_collision_bbox_min, union_min, atol=5e-3)
+            and np.allclose(rs.tree_collision_bbox_max, union_max, atol=5e-3)
+        ):
+            col_bmin = tuple(float(v) for v in rs.tree_collision_bbox_min)
+            col_bmax = tuple(float(v) for v in rs.tree_collision_bbox_max)
+        else:
+            col_bmin = union_min
+            col_bmax = union_max
+
+        col_center = (
+            tuple(float(v) for v in rs.tree_collision_center[:3])
+            if rs is not None
+            else (0.0, 0.0, 0.0)
+        )
+        col_radius = float(rs.tree_collision_radius) if rs is not None else 0.25
+        col_blob = rf.save_tree_collision(
+            rf.TreeCollision(
+                center=col_center,
+                radius=col_radius,
+                bbox_min=col_bmin,
+                bbox_max=col_bmax,
+            )
+        )
+        with open(f"{filepath}.collision", "wb") as col_handle:
+            col_handle.write(col_blob)
+        stats["collision_bytes"] = len(col_blob)
+
     return stats, warnings
 
 

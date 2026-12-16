@@ -36,7 +36,7 @@ All data is little-endian.  Coordinates are in the game's space
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import numpy as np
@@ -114,6 +114,12 @@ VF_SWAY = 108             # stride 20
 # and BGRA vertex colour + wind sway weight alpha (COLOR0). Total 28 bytes.
 VF_S2_GRASS = 109         # stride 28
 
+# Shogun 2 vegetation (trees, shrubs, props, billboards, legacy .tree_mesh):
+# All attributes are standard IEEE 754 float16 (XYZ / RGBA), never BGRA.
+VF_S2_TREE_V3 = 110        # stride 60 (matType 43 branch, 44 leaf)
+VF_S2_TREE_LEGACY = 111    # stride 52 (matType 19 branch, 20 leaf, 7 decal)
+VF_S2_TREE_BILLBOARD = 112 # stride 28 (matType 8 billboard atlas)
+
 # What such a mesh declares in the file.  Kept as a constant of its own
 # because 12 is not a layout this module can size on its own - only the
 # pairing with a stride of 20 identifies it.
@@ -132,6 +138,9 @@ VERTEX_FORMAT_NAMES = {
     VF_S2_STATIC_FLOAT: "Shogun2_StaticFloat",
     VF_S2_BOW_WAVE: "Shogun2_BowWave",
     VF_S2_GRASS: "Shogun2_Grass",
+    VF_S2_TREE_V3: "Shogun2_TreeV3",
+    VF_S2_TREE_LEGACY: "Shogun2_TreeLegacy",
+    VF_S2_TREE_BILLBOARD: "Shogun2_TreeBillboard",
     VF_VEGETATION: "Vegetation",
     VF_TREE_BILLBOARD: "TreeBillboard",
     VF_GRASS: "Grass",
@@ -144,6 +153,10 @@ VERTEX_FORMAT_NAMES = {
 # ModelMaterialEnum (ushort in the file)
 MATERIAL_NAMES = {
     3: "shogun2_grass",
+    7: "shogun2_tree_decal",
+    8: "shogun2_tree_billboard",
+    19: "shogun2_tree_branch_legacy",
+    20: "shogun2_tree_leaf_legacy",
     22: "bow_wave",
     26: "non_renderable",
     29: "texture_combo_vertex_wind",
@@ -152,6 +165,8 @@ MATERIAL_NAMES = {
     32: "standard_simple",
     34: "campaign_trees",
     38: "point_light",
+    43: "shogun2_tree_branch",
+    44: "shogun2_tree_leaf",
     45: "static_point_light",
     46: "debug_geometry",
     49: "custom_terrain",
@@ -198,6 +213,32 @@ MATERIAL_NAMES = {
 MATERIAL_IDS = {v: k for k, v in MATERIAL_NAMES.items()}
 
 MAT_S2_GRASS = 3
+MAT_S2_TREE_DECAL = 7
+MAT_S2_TREE_BILLBOARD = 8
+MAT_S2_TREE_BRANCH_LEGACY = 19
+MAT_S2_TREE_LEAF_LEGACY = 20
+MAT_S2_TREE_BRANCH = 43
+MAT_S2_TREE_LEAF = 44
+S2_TREE_V3_MATERIAL_IDS = (MAT_S2_TREE_BRANCH, MAT_S2_TREE_LEAF)
+S2_TREE_LEGACY_MATERIAL_IDS = (
+    MAT_S2_TREE_DECAL,
+    MAT_S2_TREE_BRANCH_LEGACY,
+    MAT_S2_TREE_LEAF_LEGACY,
+)
+S2_TREE_MATRIX_MATERIAL_IDS = (
+    MAT_S2_TREE_BRANCH_LEGACY,
+    MAT_S2_TREE_LEAF_LEGACY,
+    MAT_S2_TREE_BRANCH,
+    MAT_S2_TREE_LEAF,
+)
+S2_TREE_MATERIAL_IDS = (
+    MAT_S2_TREE_DECAL,
+    MAT_S2_TREE_BILLBOARD,
+    MAT_S2_TREE_BRANCH_LEGACY,
+    MAT_S2_TREE_LEAF_LEGACY,
+    MAT_S2_TREE_BRANCH,
+    MAT_S2_TREE_LEAF,
+)
 MAT_CUSTOM_TERRAIN = 49
 MAT_TERRAIN_TILES = 101
 MAT_WEIGHTED = 65
@@ -485,6 +526,24 @@ def _quantize_weights(weights: np.ndarray) -> np.ndarray:
     return np.clip(q, 0, 255).astype(np.uint8)
 
 
+def _apply_mat3x4(mat: tuple, pts: np.ndarray) -> np.ndarray:
+    """Apply a row-major 3x4 affine matrix to (n, 3) float points."""
+    p = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    m = np.asarray(mat, dtype=np.float64).reshape(3, 4)
+    return p @ m[:, :3].T + m[:, 3]
+
+
+def _invert_mat3x4(mat: tuple) -> tuple[float, ...]:
+    """Invert a row-major 3x4 affine matrix, falling back to identity if singular."""
+    m = np.eye(4, dtype=np.float64)
+    m[:3, :4] = np.asarray(mat, dtype=np.float64).reshape(3, 4)
+    det = float(np.linalg.det(m[:3, :3]))
+    if not np.isfinite(det) or abs(det) < 1e-12:
+        return IDENTITY_3X4
+    inv = np.linalg.inv(m)
+    return tuple(float(v) for v in inv[:3, :4].ravel())
+
+
 # ---------------------------------------------------------------------------
 # Mesh data container
 # ---------------------------------------------------------------------------
@@ -622,6 +681,22 @@ def _vertex_dtype(vertex_format: int, version: int) -> np.dtype:
         fields = [("pos", "<f2", (4,)), ("uv", "<f4", (2,)),
                   ("normal", "u1", (4,)), ("face_normal", "u1", (4,)),
                   ("col", "u1", (4,))]
+    elif vertex_format == VF_S2_TREE_V3:
+        # 60-byte Shogun 2 tree branch (43) / leaf (44) vertex: all float16.
+        fields = [("pos", "<f2", (4,)), ("pos1", "<f2", (4,)),
+                  ("normal", "<f2", (4,)), ("tangent", "<f2", (4,)),
+                  ("binormal", "<f2", (4,)), ("uv", "<f2", (2,)),
+                  ("weights_and_bone", "<f2", (4,)), ("col", "<f2", (4,))]
+    elif vertex_format == VF_S2_TREE_LEGACY:
+        # 52-byte legacy .tree_mesh / shrub / decal vertex: all float16.
+        fields = [("pos", "<f2", (4,)), ("normal", "<f2", (4,)),
+                  ("tangent", "<f2", (4,)), ("binormal", "<f2", (4,)),
+                  ("uv", "<f2", (2,)), ("weights_and_bone", "<f2", (4,)),
+                  ("col", "<f2", (4,))]
+    elif vertex_format == VF_S2_TREE_BILLBOARD:
+        # 28-byte Shogun 2 tree billboard vertex (matType 8): all float16.
+        fields = [("pos", "<f2", (4,)), ("normal", "<f2", (4,)),
+                  ("uv", "<f2", (2,)), ("col", "<f2", (4,))]
     else:
         raise RmvFormatError(
             f"Unsupported vertex format {vertex_format} "
@@ -681,7 +756,8 @@ def _weight_count(vertex_format: int) -> int:
 
 
 def decode_vertices(buf: bytes, offset: int, count: int, stride: int,
-                    vertex_format: int, version: int) -> RmvMeshData:
+                    vertex_format: int, version: int,
+                    *, bone_matrices: Optional[tuple] = None) -> RmvMeshData:
     """Decode a raw vertex block into an RmvMeshData (indices left empty)."""
     dt = _vertex_dtype(vertex_format, version)
     if dt.itemsize != stride:
@@ -801,6 +877,39 @@ def decode_vertices(buf: bytes, offset: int, count: int, stride: int,
             / 255.0 * 2.0 - 1.0
         )
         mesh.colours = raw["col"][:, [2, 1, 0, 3]].astype(np.float32) / 255.0
+    elif vertex_format == VF_S2_TREE_V3:
+        raw_p0 = raw["pos"][:, :3].astype(np.float32)
+        raw_p1 = raw["pos1"][:, :3].astype(np.float32)
+        wb = raw["weights_and_bone"].astype(np.float32)
+        m0, m1 = (
+            bone_matrices
+            if (bone_matrices is not None and len(bone_matrices) == 2)
+            else (IDENTITY_3X4, IDENTITY_3X4)
+        )
+        pos_model = (
+            _apply_mat3x4(m0, raw_p0) * wb[:, 0:1].astype(np.float64)
+            + _apply_mat3x4(m1, raw_p1) * wb[:, 1:2].astype(np.float64)
+        )
+        mesh.positions = pos_model.astype(np.float32)
+        mesh.normals = raw["normal"][:, :3].astype(np.float32)
+        mesh.tangents = raw["tangent"][:, :3].astype(np.float32)
+        mesh.binormals = raw["binormal"][:, :3].astype(np.float32)
+        mesh.uv0 = raw["uv"].astype(np.float32)
+        mesh.colours = raw["col"].astype(np.float32)
+        mesh.extras["weights_and_bone"] = wb
+    elif vertex_format == VF_S2_TREE_LEGACY:
+        mesh.positions = raw["pos"][:, :3].astype(np.float32)
+        mesh.normals = raw["normal"][:, :3].astype(np.float32)
+        mesh.tangents = raw["tangent"][:, :3].astype(np.float32)
+        mesh.binormals = raw["binormal"][:, :3].astype(np.float32)
+        mesh.uv0 = raw["uv"].astype(np.float32)
+        mesh.colours = raw["col"].astype(np.float32)
+        mesh.extras["weights_and_bone"] = raw["weights_and_bone"].astype(np.float32)
+    elif vertex_format == VF_S2_TREE_BILLBOARD:
+        mesh.positions = raw["pos"][:, :3].astype(np.float32)
+        mesh.normals = raw["normal"][:, :3].astype(np.float32)
+        mesh.uv0 = raw["uv"].astype(np.float32)
+        mesh.colours = raw["col"].astype(np.float32)
 
     mesh.raw_block = bytes(buf[offset:offset + count * stride])
     mesh.raw_format = vertex_format
@@ -810,12 +919,14 @@ def decode_vertices(buf: bytes, offset: int, count: int, stride: int,
 
 def _encode_vertices_shogun2(mesh: RmvMeshData, raw: np.ndarray,
                              dt: np.dtype, vertex_format: int,
-                             high_precision: bool) -> bytes:
+                             high_precision: bool,
+                             *, bone_matrices: Optional[tuple] = None) -> bytes:
     """Encode the Shogun 2 vertex layouts.  The tangent frame is stored
     X/Z swapped, exactly as in the modern Static vertex (see
     decode_vertices).  The bow wave's second position channel - where the
     crest travels to - has no standard field to live in and rides in
     mesh.extras, the same way a vegetation vertex's does."""
+    n = mesh.vertex_count
     if vertex_format == VF_S2_GRASS:
         raw["pos"] = encode_position_half4(mesh.positions, high_precision=False)
         raw["uv"] = np.asarray(mesh.uv0, np.float32)
@@ -825,7 +936,7 @@ def _encode_vertices_shogun2(mesh: RmvMeshData, raw: np.ndarray,
         face_nrm = mesh.extras.get("face_normal")
         if (
             face_nrm is None
-            or np.asarray(face_nrm).shape != (mesh.vertex_count, 3)
+            or np.asarray(face_nrm).shape != (n, 3)
         ):
             if len(mesh.indices) >= 3:
                 face_nrm = _compute_triangle_face_normals(
@@ -840,6 +951,44 @@ def _encode_vertices_shogun2(mesh: RmvMeshData, raw: np.ndarray,
             np.round(np.asarray(mesh.colours, np.float32) * 255.0), 0, 255
         ).astype(np.uint8)
         raw["col"] = col_rgba[:, [2, 1, 0, 3]]  # RGBA -> BGRA
+        return raw.tobytes()
+
+    if vertex_format == VF_S2_TREE_BILLBOARD:
+        raw["pos"] = encode_position_half4(mesh.positions, high_precision=False)
+        raw["normal"] = _half4_direction(mesh.normals, n)
+        raw["uv"] = np.asarray(mesh.uv0, np.float32).astype(np.float16)
+        raw["col"] = np.asarray(mesh.colours, np.float32).astype(np.float16)
+        return raw.tobytes()
+
+    if vertex_format in (VF_S2_TREE_V3, VF_S2_TREE_LEGACY):
+        wb_raw = mesh.extras.get("weights_and_bone")
+        if wb_raw is not None and np.asarray(wb_raw).shape == (n, 4):
+            wb = np.asarray(wb_raw, np.float32)
+        else:
+            wb = np.tile(np.array([1.0, 0.0, 1.0, 2.0], np.float32), (n, 1))
+        if vertex_format == VF_S2_TREE_V3:
+            m0, m1 = (
+                bone_matrices
+                if (bone_matrices is not None and len(bone_matrices) == 2)
+                else (IDENTITY_3X4, IDENTITY_3X4)
+            )
+            p0_local = _apply_mat3x4(_invert_mat3x4(m0), mesh.positions)
+            p1_local = _apply_mat3x4(_invert_mat3x4(m1), mesh.positions)
+            has_w0 = np.abs(wb[:, 0]) > 1e-6
+            has_w1 = np.abs(wb[:, 1]) > 1e-6
+            neither = ~(has_w0 | has_w1)
+            p0_out = np.where((has_w0 | neither)[:, None], p0_local, 0.0)
+            p1_out = np.where(has_w1[:, None], p1_local, 0.0)
+            raw["pos"] = encode_position_half4(p0_out, high_precision=False)
+            raw["pos1"] = encode_position_half4(p1_out, high_precision=False)
+        else:
+            raw["pos"] = encode_position_half4(mesh.positions, high_precision=False)
+        raw["normal"] = _half4_direction(mesh.normals, n)
+        raw["tangent"] = _half4_direction(mesh.tangents, n)
+        raw["binormal"] = _half4_direction(mesh.binormals, n)
+        raw["uv"] = np.asarray(mesh.uv0, np.float32).astype(np.float16)
+        raw["weights_and_bone"] = wb.astype(np.float16)
+        raw["col"] = np.asarray(mesh.colours, np.float32).astype(np.float16)
         return raw.tobytes()
 
     names = dt.names
@@ -875,6 +1024,8 @@ EXTRA_CHANNELS = {
     VF_TREE_BILLBOARD: {"unknown": 4},
     VF_S2_BOW_WAVE: {"pos2": 4, "unknown": 1},
     VF_S2_GRASS: {"face_normal": 3},
+    VF_S2_TREE_V3: {"weights_and_bone": 4},
+    VF_S2_TREE_LEGACY: {"weights_and_bone": 4},
     VF_POSITION_HALF: {"w": 1},
     VF_CUSTOM_TERRAIN2: {"col1": 4, "col2": 4},
 }
@@ -949,7 +1100,8 @@ def _encode_vertices_vegetation(mesh: RmvMeshData, raw: np.ndarray,
 
 
 def encode_vertices(mesh: RmvMeshData, vertex_format: int, version: int,
-                    high_precision: bool = True) -> bytes:
+                    high_precision: bool = True,
+                    *, bone_matrices: Optional[tuple] = None) -> bytes:
     """Encode mesh vertex data for the given format/version.
 
     If the mesh still carries its original raw bytes (loaded and unmodified)
@@ -981,9 +1133,12 @@ def encode_vertices(mesh: RmvMeshData, vertex_format: int, version: int,
     names = dt.names
 
     if vertex_format in (VF_S2_POSITION_UV, VF_S2_STATIC_NO_UV2,
-                         VF_S2_STATIC_FLOAT, VF_S2_BOW_WAVE, VF_S2_GRASS):
-        return _encode_vertices_shogun2(mesh, raw, dt, vertex_format,
-                                        high_precision)
+                         VF_S2_STATIC_FLOAT, VF_S2_BOW_WAVE, VF_S2_GRASS,
+                         VF_S2_TREE_V3, VF_S2_TREE_LEGACY,
+                         VF_S2_TREE_BILLBOARD):
+        return _encode_vertices_shogun2(
+            mesh, raw, dt, vertex_format, high_precision,
+            bone_matrices=bone_matrices)
 
     if vertex_format in (VF_POSITION_HALF, VF_TREE_BILLBOARD, VF_GRASS,
                          VF_VEGETATION):
@@ -1638,6 +1793,10 @@ class Shogun2Material:
     texture_paths: list = field(default_factory=list)   # [str]
     # -1 = not attached to a bone.  None = this material has no bone field.
     bone_index: Optional[int] = None
+    # Shogun 2 tree branch/leaf materials (19, 20, 43, 44): pair of 3x4 affine
+    # matrices (M0 root/stump, M1 upper trunk/canopy pivot) stored right after
+    # the 512-byte texture stem.
+    bone_matrices: Optional[tuple] = None
     # Byte offsets into `raw` for the fields we understand, so write() can
     # patch them back without having to re-derive the layout, plus the
     # values as first parsed.  CA's fixed-width fields often keep junk
@@ -1710,7 +1869,8 @@ class Shogun2Material:
     def build(version: int, material_id: int = 21, model_name: str = "",
               shader_name: str = "rigid_default",
               texture_paths=(), bone_index: Optional[int] = -1,
-              texture_slots: int = 2) -> "Shogun2Material":
+              texture_slots: int = 2,
+              bone_matrices: Optional[tuple] = None) -> "Shogun2Material":
         """Create a material block from scratch (for meshes authored in
         Blender rather than loaded from a file).
 
@@ -1720,12 +1880,24 @@ class Shogun2Material:
         no bone field at all (32 and friends).
         """
         blob = bytearray()
-        if material_id == MAT_S2_GRASS:
+        if (
+            material_id == MAT_S2_GRASS
+            or material_id in S2_TREE_MATERIAL_IDS
+        ):
             if version >= 2:
                 blob += _encode_fixed_utf16(shader_name or "rigid_default",
                                             _S2_STR32)
             stem_path = next((str(p) for p in texture_paths if p), "")
             blob += _encode_fixed_utf16(stem_path, _S2_STR256)
+            if material_id in S2_TREE_MATRIX_MATERIAL_IDS:
+                mats = bone_matrices
+                if not mats or len(mats) != 2:
+                    mats = (IDENTITY_3X4, IDENTITY_3X4)
+                for m in mats:
+                    vals = [float(v) for v in m][:12]
+                    if len(vals) < 12:
+                        vals += list(IDENTITY_3X4[len(vals):])
+                    blob += struct.pack("<12f", *vals)
             return Shogun2Material.parse(bytes(blob), 0, material_id, version,
                                          len(blob))
         if version >= 2:
@@ -1756,15 +1928,30 @@ class Shogun2Material:
             pos += width
             return value
 
-        # Material 3 (grass) carries an optional v2+ shader name followed by
-        # one 512-byte UTF-16LE texture stem, with no model_name or bone_index.
-        if material_id == MAT_S2_GRASS:
+        # Material 3 (grass) and materials 7, 8, 19, 20, 43, 44 (trees/shrubs/
+        # billboards) carry an optional v2+ shader name followed by one
+        # 512-byte UTF-16LE texture stem; 19/20/43/44 follow with two 3x4
+        # float32 bone matrices (M0, M1 = 96 bytes).
+        if (
+            material_id == MAT_S2_GRASS
+            or material_id in S2_TREE_MATERIAL_IDS
+        ):
             if version >= 2 and size >= _S2_STR32:
                 mat.shader_name = take_str("shader_name", _S2_STR32)
             else:
                 mat.shader_name = "rigid_default"
-            for i in range((size - pos) // _S2_STR256):
-                mat.texture_paths.append(take_str(f"texture{i}", _S2_STR256))
+            if size - pos >= _S2_STR256:
+                mat.texture_paths.append(take_str("texture0", _S2_STR256))
+            if (
+                material_id in S2_TREE_MATRIX_MATERIAL_IDS
+                and size - pos >= 96
+            ):
+                m0 = struct.unpack_from("<12f", raw, pos)
+                m1 = struct.unpack_from("<12f", raw, pos + 48)
+                mat.bone_matrices = (m0, m1)
+                mat._offsets["bone_matrices"] = pos
+                mat._original["bone_matrices"] = (m0, m1)
+                pos += 96
             return mat
 
         # Material 22 (bow_wave) carries a shader name and nothing else;
@@ -1803,6 +1990,19 @@ class Shogun2Material:
         at = self._offsets.get("bone_index")
         if at is not None and self.bone_index is not None:
             struct.pack_into("<i", out, at, self.bone_index)
+        bm_at = self._offsets.get("bone_matrices")
+        if (
+            bm_at is not None
+            and self.bone_matrices is not None
+            and len(self.bone_matrices) == 2
+            and self._original.get("bone_matrices") != self.bone_matrices
+        ):
+            m0 = [float(v) for v in self.bone_matrices[0]][:12]
+            m1 = [float(v) for v in self.bone_matrices[1]][:12]
+            m0 += list(IDENTITY_3X4[len(m0):])
+            m1 += list(IDENTITY_3X4[len(m1):])
+            struct.pack_into("<12f", out, bm_at, *m0)
+            struct.pack_into("<12f", out, bm_at + 48, *m1)
         return bytes(out)
 
 
@@ -2405,6 +2605,26 @@ def _shogun2_vertex_format(stride: int, material_id: int) -> int:
                 f"Unexpected Shogun 2 grass vertex stride {stride} (expected 28)"
             )
         return VF_S2_GRASS
+    if material_id in S2_TREE_V3_MATERIAL_IDS:
+        if stride != 60:
+            raise RmvFormatError(
+                f"Unexpected Shogun 2 vegetation v3 stride {stride} "
+                f"(expected 60 for material {material_id})"
+            )
+        return VF_S2_TREE_V3
+    if material_id in S2_TREE_LEGACY_MATERIAL_IDS:
+        if stride != 52:
+            raise RmvFormatError(
+                f"Unexpected Shogun 2 legacy vegetation stride {stride} "
+                f"(expected 52 for material {material_id})"
+            )
+        return VF_S2_TREE_LEGACY
+    if material_id == MAT_S2_TREE_BILLBOARD:
+        if stride != 28:
+            raise RmvFormatError(
+                f"Unexpected Shogun 2 billboard vertex stride {stride} (expected 28)"
+            )
+        return VF_S2_TREE_BILLBOARD
     try:
         return _S2_FORMAT_BY_STRIDE[stride]
     except KeyError:
@@ -2429,8 +2649,10 @@ def _load_shogun2_model(buf: bytes, offset: int,
               if vertex_count else 0)
     if vertex_count > 0 and stride > 0:
         material.vertex_format = _shogun2_vertex_format(stride, material_id)
-        mesh = decode_vertices(buf, offset + vertex_offset, vertex_count,
-                               stride, material.vertex_format, version)
+        mesh = decode_vertices(
+            buf, offset + vertex_offset, vertex_count,
+            stride, material.vertex_format, version,
+            bone_matrices=material.bone_matrices)
     else:
         # Non-renderable meshes (materials 26 and 45) declare a vertex
         # count but store no vertex block at all - the index data starts
@@ -2599,8 +2821,19 @@ def _save_shogun2(rmv: RmvFile, high_precision: bool,
                     f"{type(mat).__name__} - a model imported from a "
                     f"Rome 2+ file cannot be exported as v{version} "
                     f"without conversion")
-            vertex_blob = encode_vertices(model.mesh, mat.vertex_format,
-                                          version, high_precision)
+            raw_mats = mat._original.get("bone_matrices")
+            if (
+                mat.vertex_format == VF_S2_TREE_V3
+                and raw_mats is not None
+                and raw_mats != mat.bone_matrices
+                and model.mesh.raw_block is not None
+            ):
+                mesh_for_encode = replace(model.mesh, raw_block=None)
+            else:
+                mesh_for_encode = model.mesh
+            vertex_blob = encode_vertices(
+                mesh_for_encode, mat.vertex_format, version, high_precision,
+                bone_matrices=mat.bone_matrices)
             index_blob = model.mesh.indices.astype("<u2").tobytes()
             lod_entries.append(
                 (model, mat.write(), vertex_blob, index_blob))
@@ -2768,3 +3001,73 @@ def save(rmv: RmvFile, high_precision: bool = True,
         if len(reloaded.lods) != len(rmv.lods):
             raise RmvFormatError("Save verification failed (lod count)")
     return blob
+
+
+# ---------------------------------------------------------------------------
+# Companion .rigid_model_v2.collision (Shogun 2 tree trunk collision, CLSN v1)
+# ---------------------------------------------------------------------------
+
+TREE_COLLISION_MAGIC = b"CLSN"
+TREE_COLLISION_VERSION = 1
+_TREE_COLLISION = struct.Struct("<4sI10f")
+assert _TREE_COLLISION.size == 48
+
+
+@dataclass
+class TreeCollision:
+    """48-byte Shogun 2 companion `<tree>.rigid_model_v2.collision` (`CLSN` v1)."""
+    center: tuple = (0.0, 0.0, 0.0)
+    radius: float = 0.25
+    bbox_min: tuple = (0.0, 0.0, 0.0)
+    bbox_max: tuple = (0.0, 0.0, 0.0)
+    version: int = TREE_COLLISION_VERSION
+
+    def write(self) -> bytes:
+        cx, cy, cz = (float(v) for v in self.center[:3])
+        r = float(self.radius)
+        minx, miny, minz = (float(v) for v in self.bbox_min[:3])
+        maxx, maxy, maxz = (float(v) for v in self.bbox_max[:3])
+        return _TREE_COLLISION.pack(
+            TREE_COLLISION_MAGIC,
+            int(self.version),
+            cx, cy, cz, r,
+            minx, miny, minz,
+            maxx, maxy, maxz,
+        )
+
+
+def load_tree_collision(data: bytes) -> TreeCollision:
+    """Parse a 48-byte Shogun 2 `.rigid_model_v2.collision` (`CLSN` v1) buffer."""
+    if len(data) < _TREE_COLLISION.size:
+        raise RmvFormatError(
+            f"Tree collision file too small ({len(data)} bytes, expected 48)"
+        )
+    magic, version, *floats = _TREE_COLLISION.unpack_from(data, 0)
+    if magic != TREE_COLLISION_MAGIC:
+        raise RmvFormatError(
+            f"Invalid tree collision magic {magic!r} (expected b'CLSN')"
+        )
+    if version != TREE_COLLISION_VERSION:
+        raise RmvFormatError(
+            f"Unsupported tree collision version {version} (expected 1)"
+        )
+    if not all(np.isfinite(floats)):
+        raise RmvFormatError("Tree collision contains non-finite float values")
+    cx, cy, cz, radius, minx, miny, minz, maxx, maxy, maxz = floats
+    return TreeCollision(
+        center=(cx, cy, cz),
+        radius=radius,
+        bbox_min=(minx, miny, minz),
+        bbox_max=(maxx, maxy, maxz),
+        version=version,
+    )
+
+
+def save_tree_collision(collision: TreeCollision) -> bytes:
+    """Serialize a `TreeCollision` (`CLSN` v1) to 48 bytes."""
+    if int(collision.version) != TREE_COLLISION_VERSION:
+        raise RmvFormatError(
+            f"Unsupported tree collision version {collision.version} (expected 1)"
+        )
+    return collision.write()
+

@@ -365,24 +365,24 @@ class ImportRmv2Dialog(_BaseIoDialog):
         initial_path: str = "",
     ) -> None:
         super().__init__(parent, qsettings=qsettings)
-        self.setWindowTitle("Import Total War Model (.rigid_model_v2)")
+        self.setWindowTitle("Import Total War Model (.rigid_model_v2 / .tree_mesh)")
         self.setMinimumWidth(480)
 
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
         path_tip = (
-            "Path to one or multiple ';'-separated .rigid_model_v2 (v0-v3 Shogun 2 "
-            "models/grass or v5-v8) files to import. Multi-file imports place each model "
-            "onto its own layer."
+            "Path to one or multiple ';'-separated .rigid_model_v2 or legacy Shogun 2 "
+            ".tree_mesh (v0-v3 Shogun 2 models, grass, trees/shrubs/billboards, or v5-v8) "
+            "files to import. Multi-file imports place each model onto its own layer."
         )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
-            "Total War Model (*.rigid_model_v2);;All Files (*)",
+            "Total War Model (*.rigid_model_v2 *.tree_mesh);;Rigid Model v2 (*.rigid_model_v2);;Shogun 2 Legacy Tree (*.tree_mesh);;All Files (*)",
             save=False,
             initial=initial_path,
             edit_tip=path_tip,
-            browse_tip="Select one or multiple .rigid_model_v2 files to import.",
+            browse_tip="Select one or multiple .rigid_model_v2 or .tree_mesh files to import.",
             multi=True,
             get_start_dir=self._get_last_dir,
             on_picked=self._record_picked_path,
@@ -650,7 +650,7 @@ class ExportRmv2Dialog(_BaseIoDialog):
         initial_path: str = "",
     ) -> None:
         super().__init__(parent, qsettings=qsettings)
-        self.setWindowTitle("Export Total War Model (.rigid_model_v2)")
+        self.setWindowTitle("Export Total War Model (.rigid_model_v2 / .tree_mesh)")
         self.setMinimumWidth(480)
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -658,12 +658,17 @@ class ExportRmv2Dialog(_BaseIoDialog):
 
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
-            "Total War Model (*.rigid_model_v2);;All Files (*)",
+            "Total War Model (*.rigid_model_v2 *.tree_mesh);;Rigid Model v2 (*.rigid_model_v2);;Shogun 2 Legacy Tree (*.tree_mesh);;All Files (*)",
             save=True,
             initial=initial_path,
-            edit_tip="Destination .rigid_model_v2 file path.",
+            edit_tip="Destination .rigid_model_v2 or legacy .tree_mesh file path.",
         )
-        _add_row(form, "Output File:", path_row, "Destination .rigid_model_v2 file path.")
+        _add_row(
+            form,
+            "Output File:",
+            path_row,
+            "Destination .rigid_model_v2 or legacy .tree_mesh file path.",
+        )
 
         self.source_combo = QtWidgets.QComboBox(self)
         _populate_combo(
@@ -721,6 +726,16 @@ class ExportRmv2Dialog(_BaseIoDialog):
         _set_tip(self.write_attach_check, metadata.FIELD_TOOLTIPS["write_attach_points"])
         form.addRow("", self.write_attach_check)
 
+        self.write_tree_collision_check = QtWidgets.QCheckBox(
+            "Write companion .collision (Shogun 2 trees)", self
+        )
+        self.write_tree_collision_check.setChecked(True)
+        _set_tip(
+            self.write_tree_collision_check,
+            metadata.FIELD_TOOLTIPS["write_tree_collision"],
+        )
+        form.addRow("", self.write_tree_collision_check)
+
         self.auto_lods_check = QtWidgets.QCheckBox(
             "Generate lower LODs automatically from LOD0", self
         )
@@ -741,7 +756,9 @@ class ExportRmv2Dialog(_BaseIoDialog):
         self.auto_lods_check.toggled.connect(self.auto_lod_count_spin.setEnabled)
 
         layout.addLayout(form)
-        self._add_ok_cancel(layout, "Missing File", "Choose a destination .rigid_model_v2 file.")
+        self._add_ok_cancel(
+            layout, "Missing File", "Choose a destination .rigid_model_v2 or .tree_mesh file."
+        )
 
     def get_options(self) -> dict[str, Any]:
         return {
@@ -753,6 +770,7 @@ class ExportRmv2Dialog(_BaseIoDialog):
             "apply_modifiers": bool(self.apply_modifiers_check.isChecked()),
             "high_precision": bool(self.high_precision_check.isChecked()),
             "write_attach_points": bool(self.write_attach_check.isChecked()),
+            "write_tree_collision": bool(self.write_tree_collision_check.isChecked()),
             "auto_lods": bool(self.auto_lods_check.isChecked()),
             "auto_lod_count": int(self.auto_lod_count_spin.value()),
         }

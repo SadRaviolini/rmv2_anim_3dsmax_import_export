@@ -19,6 +19,16 @@ class Rmv2ImportError(Exception):
     """Raised when a .rigid_model_v2 file cannot be imported."""
 
 
+_S2_TREE_ROLE: dict[int, str] = {
+    rf.MAT_S2_TREE_BRANCH: "branch",
+    rf.MAT_S2_TREE_BRANCH_LEGACY: "branch",
+    rf.MAT_S2_TREE_LEAF: "leaf",
+    rf.MAT_S2_TREE_LEAF_LEGACY: "leaf",
+    rf.MAT_S2_TREE_BILLBOARD: "billboard",
+    rf.MAT_S2_TREE_DECAL: "decal",
+}
+
+
 def _bytes_to_hex(raw: bytes) -> str:
     return bytes(raw).hex()
 
@@ -72,6 +82,10 @@ def _build_extra_json(material: Any, model: rf.RmvModel) -> str:
         extra["s2_raw"] = _bytes_to_hex(material.raw)
         extra["s2_bone_index_present"] = material.bone_index is not None
         extra["s2_texture_slots"] = len(material.texture_paths)
+        if material.bone_matrices is not None:
+            extra["s2_bone_matrices"] = [
+                [float(v) for v in m] for m in material.bone_matrices
+            ]
     elif isinstance(material, rf.DecalMaterial):
         extra["material_kind"] = "decal"
         extra["decal_values"] = [float(v) for v in material.values]
@@ -360,6 +374,17 @@ def _import_single_rmv2(
 
     attach_points = _collect_attach_points(rmv)
 
+    tree_collision: rf.TreeCollision | None = None
+    collision_path = f"{filepath}.collision"
+    if os.path.isfile(collision_path):
+        try:
+            with open(collision_path, "rb") as col_handle:
+                tree_collision = rf.load_tree_collision(col_handle.read())
+        except (rf.RmvFormatError, OSError) as exc:
+            warnings.append(
+                f"Failed to read companion collision '{os.path.basename(collision_path)}': {exc}"
+            )
+
     if create_helpers:
         root_layer_name = explicit_layer or stem
         root = scene_layout.new_root(
@@ -398,6 +423,27 @@ def _import_single_rmv2(
                     and not is_shogun2
                 ),
             ),
+            has_tree_collision=tree_collision is not None,
+            tree_collision_center=(
+                [float(v) for v in tree_collision.center]
+                if tree_collision is not None
+                else [0.0, 0.0, 0.0]
+            ),
+            tree_collision_radius=(
+                float(tree_collision.radius)
+                if tree_collision is not None
+                else 0.25
+            ),
+            tree_collision_bbox_min=(
+                [float(v) for v in tree_collision.bbox_min]
+                if tree_collision is not None
+                else [0.0, 0.0, 0.0]
+            ),
+            tree_collision_bbox_max=(
+                [float(v) for v in tree_collision.bbox_max]
+                if tree_collision is not None
+                else [0.0, 0.0, 0.0]
+            ),
         )
         metadata.write_root_settings(backend, root, root_settings)
     else:
@@ -422,6 +468,7 @@ def _import_single_rmv2(
         "meshes": 0,
         "vertices": 0,
         "triangles": 0,
+        "collision": tree_collision is not None,
         "nodes": created_nodes,
     }
     lod_pairs: list[tuple[int, Any]] = []
@@ -429,6 +476,15 @@ def _import_single_rmv2(
     create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
     import_explicit_normals = bool(opts.get("import_explicit_normals", True))
     import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
+
+    def _lod_role_counts(models: list[rf.RmvModel]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for m in models:
+            if not getattr(m.material, "model_name", ""):
+                role = _S2_TREE_ROLE.get(int(m.material.material_id))
+                if role:
+                    counts[role] = counts.get(role, 0) + 1
+        return counts
 
     def _import_individual_model(
         lod_index: int,
@@ -441,10 +497,18 @@ def _import_single_rmv2(
         cloths: list[tuple[rf.RmvModel, Any]],
         weighted: list[tuple[rf.ClothSkeleton, Any]],
         ropes: list[tuple[rf.RopeGraph, Any]],
+        role_counts: dict[str, int] | None = None,
     ) -> None:
         material = model.material
         mesh_data = model.mesh
-        name = material.model_name or f"{stem}_mesh{mesh_index}"
+        role = _S2_TREE_ROLE.get(int(material.material_id))
+        if material.model_name:
+            name = material.model_name
+        elif role:
+            dup = bool(role_counts and role_counts.get(role, 0) > 1)
+            name = f"{stem}_{role}_{mesh_index}" if dup else f"{stem}_{role}"
+        else:
+            name = f"{stem}_mesh{mesh_index}"
         if len(lods) > 1:
             name = f"{name}_lod{lod_index}"
 
@@ -549,15 +613,13 @@ def _import_single_rmv2(
             mat_textures = [
                 (int(t), p) for t, p in getattr(material, "textures", [])
             ]
-            preview_alpha = (
-                "TRANSPARENT"
-                if material.material_id == rf.MAT_S2_GRASS
-                else settings.alpha_mode
+            preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
+                material.material_id, mat_textures, settings.alpha_mode
             )
             pbr = rmv2_materials.build_material(
                 backend=backend,
                 name=name,
-                textures=mat_textures,
+                textures=preview_tex,
                 alpha_mode=preview_alpha,
                 texture_root=str(opts.get("texture_root", "")),
                 fallback_dir=os.path.dirname(filepath),
@@ -598,6 +660,7 @@ def _import_single_rmv2(
         cloths: list[tuple[rf.RmvModel, Any]] = []
         weighted: list[tuple[rf.ClothSkeleton, Any]] = []
         ropes: list[tuple[rf.RopeGraph, Any]] = []
+        role_counts = _lod_role_counts(lod.models)
 
         if combine_lods:
             combinable_entries = [
@@ -627,17 +690,25 @@ def _import_single_rmv2(
                         * scale
                     )
                     settings = _build_mesh_settings(model, material)
-                    sub_name = (material.model_name or "").strip() or f"{combined_name}_mat{mat_id}"
+                    role = _S2_TREE_ROLE.get(int(material.material_id))
+                    if (material.model_name or "").strip():
+                        sub_name = material.model_name.strip()
+                    elif role:
+                        sub_name = (
+                            f"{combined_name}_{role}_{mat_id}"
+                            if role_counts.get(role, 0) > 1
+                            else f"{combined_name}_{role}"
+                        )
+                    else:
+                        sub_name = f"{combined_name}_mat{mat_id}"
                     parts.append((model.mesh, pivot_max, settings, mat_id))
                     mat_textures = [
                         (int(t), p) for t, p in getattr(material, "textures", [])
                     ]
-                    preview_alpha = (
-                        "TRANSPARENT"
-                        if material.material_id == rf.MAT_S2_GRASS
-                        else settings.alpha_mode
+                    preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
+                        material.material_id, mat_textures, settings.alpha_mode
                     )
-                    sub_specs.append((mat_id, sub_name, mat_textures, preview_alpha))
+                    sub_specs.append((mat_id, sub_name, preview_tex, preview_alpha))
 
                 node = mesh_build.build_combined_mesh_node(
                     backend=backend,
@@ -699,6 +770,7 @@ def _import_single_rmv2(
                     cloths=cloths,
                     weighted=weighted,
                     ropes=ropes,
+                    role_counts=role_counts,
                 )
         else:
             for mesh_index, model in enumerate(lod.models):
@@ -712,6 +784,7 @@ def _import_single_rmv2(
                     cloths=cloths,
                     weighted=weighted,
                     ropes=ropes,
+                    role_counts=role_counts,
                 )
 
         _bind_cloths(backend, cloths, weighted)
@@ -799,6 +872,7 @@ def import_files(
         "meshes": 0,
         "vertices": 0,
         "triangles": 0,
+        "collision": False,
         "nodes": all_nodes,
     }
     used_layers: dict[str, int] = {}
@@ -820,6 +894,9 @@ def import_files(
             agg_stats["meshes"] += int(stats.get("meshes", 0))
             agg_stats["vertices"] += int(stats.get("vertices", 0))
             agg_stats["triangles"] += int(stats.get("triangles", 0))
+            agg_stats["collision"] = bool(agg_stats["collision"]) or bool(
+                stats.get("collision", False)
+            )
             for w in warns:
                 all_warnings.append(f"{os.path.basename(fp)}: {w}")
 

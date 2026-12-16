@@ -8,6 +8,8 @@ from typing import Any
 
 from PySide6 import QtCore, QtWidgets
 
+from tw_formats import rmv2_format as rf
+
 from .. import (
     capabilities,
     export_anim,
@@ -62,6 +64,61 @@ def _parse_vec4(text: str) -> list[float] | None:
         return [float(p) for p in parts]
     except ValueError:
         return None
+
+
+def _is_s2_tree_matrix_mesh(
+    ms: metadata.MeshSettings,
+    container: str,
+    version: int,
+) -> bool:
+    if (
+        str(container or "RMV2").upper() != "RMV2"
+        or int(version) not in rf.SHOGUN2_VERSIONS
+    ):
+        return False
+    mid = metadata.resolved_shogun2_material_id(ms)
+    return mid is not None and mid in rf.S2_TREE_MATRIX_MATERIAL_IDS
+
+
+def _read_s2_m1_translation(ms: metadata.MeshSettings) -> tuple[float, float, float]:
+    if ms.extra_json:
+        try:
+            extra = json.loads(ms.extra_json)
+        except ValueError:
+            extra = {}
+        mats = extra.get("s2_bone_matrices") if isinstance(extra, dict) else None
+        if isinstance(mats, (list, tuple)) and len(mats) >= 2:
+            m1 = mats[1]
+            if isinstance(m1, (list, tuple)) and len(m1) >= 12:
+                return (float(m1[3]), float(m1[7]), float(m1[11]))
+    return (0.0, 0.0, 0.0)
+
+
+def _write_s2_m1_translation(
+    ms: metadata.MeshSettings, tx: float, ty: float, tz: float
+) -> None:
+    try:
+        extra = json.loads(ms.extra_json) if ms.extra_json else {}
+    except ValueError:
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+    mats = extra.get("s2_bone_matrices")
+    if (
+        isinstance(mats, list)
+        and len(mats) == 2
+        and all(isinstance(r, list) and len(r) >= 12 for r in mats)
+    ):
+        m0 = [float(v) for v in mats[0][:12]]
+        m1 = [float(v) for v in mats[1][:12]]
+    else:
+        m0 = [float(v) for v in rf.IDENTITY_3X4]
+        m1 = [float(v) for v in rf.IDENTITY_3X4]
+    m1[3] = float(tx)
+    m1[7] = float(ty)
+    m1[11] = float(tz)
+    extra["s2_bone_matrices"] = [m0, m1]
+    ms.extra_json = json.dumps(extra)
 
 
 class TotalWarDockWidget(QtWidgets.QDockWidget):
@@ -220,22 +277,22 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         _set_tip(self.io_unit_label, metadata.FIELD_TOOLTIPS["auto_unit_scale"])
         layout.addWidget(self.io_unit_label)
 
-        model_box = QtWidgets.QGroupBox("Models (.rigid_model_v2, v0-v3 && v5-v8)", inner)
+        model_box = QtWidgets.QGroupBox("Models (.rigid_model_v2 / .tree_mesh, v0-v3 && v5-v8)", inner)
         _set_tip(
             model_box,
-            "Modern and Shogun 2 (including grass shader) RigidModel v2 import, export, and multi-root batch export.",
+            "Modern and Shogun 2 (grass, trees, shrubs, billboards, .tree_mesh, .collision) RigidModel v2 import, export, and batch export.",
         )
         m_lay = QtWidgets.QVBoxLayout(model_box)
-        self.btn_import_rmv2 = QtWidgets.QPushButton("Import .rigid_model_v2...", inner)
+        self.btn_import_rmv2 = QtWidgets.QPushButton("Import .rigid_model_v2 / .tree_mesh...", inner)
         _set_tip(
             self.btn_import_rmv2,
-            "Import one or multiple Total War .rigid_model_v2 (v0-v3 Shogun 2 models & grass, "
-            "or v5-v8 Rome II through Warhammer III) files into the scene.",
+            "Import one or multiple Total War .rigid_model_v2 or legacy .tree_mesh (v0-v3 Shogun 2 models, "
+            "grass, trees/billboards + companion .collision, or v5-v8 Rome II through Warhammer III) files.",
         )
-        self.btn_export_rmv2 = QtWidgets.QPushButton("Export .rigid_model_v2...", inner)
+        self.btn_export_rmv2 = QtWidgets.QPushButton("Export .rigid_model_v2 / .tree_mesh...", inner)
         _set_tip(
             self.btn_export_rmv2,
-            "Export active Root hierarchy or selected meshes to a .rigid_model_v2 file.",
+            "Export active Root hierarchy or selected meshes to a .rigid_model_v2 or .tree_mesh file (with companion .collision for trees).",
         )
         self.btn_batch_export = QtWidgets.QPushButton(
             "Batch Export All Scene Roots...", inner
@@ -505,6 +562,62 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         rp_lay.addWidget(self.root_params_table)
         layout.addWidget(self.root_params_group)
 
+        # Shogun 2 Tree Collision (.rigid_model_v2.collision CLSN v1)
+        self.root_tree_col_group = QtWidgets.QGroupBox("Shogun 2 Tree Collision (.collision)", inner)
+        _set_tip(self.root_tree_col_group, metadata.FIELD_TOOLTIPS["write_tree_collision"])
+        tc_form = QtWidgets.QFormLayout(self.root_tree_col_group)
+
+        self.root_tree_col_check = QtWidgets.QCheckBox(
+            "Enable companion .rigid_model_v2.collision (CLSN v1)",
+            self.root_tree_col_group,
+        )
+        self.root_tree_col_check.toggled.connect(self._on_root_edited)
+        _set_tip(self.root_tree_col_check, metadata.FIELD_TOOLTIPS["tree_collision_enabled"])
+        tc_form.addRow("", self.root_tree_col_check)
+
+        tc_center_row = QtWidgets.QHBoxLayout()
+        self.root_tree_col_cx = QtWidgets.QDoubleSpinBox(self.root_tree_col_group)
+        self.root_tree_col_cy = QtWidgets.QDoubleSpinBox(self.root_tree_col_group)
+        self.root_tree_col_cz = QtWidgets.QDoubleSpinBox(self.root_tree_col_group)
+        for sp in (self.root_tree_col_cx, self.root_tree_col_cy, self.root_tree_col_cz):
+            sp.setRange(-1000.0, 1000.0)
+            sp.setDecimals(4)
+            sp.setSingleStep(0.05)
+            sp.valueChanged.connect(self._on_root_edited)
+            _set_tip(sp, metadata.FIELD_TOOLTIPS["tree_collision_center"])
+            tc_center_row.addWidget(sp, 1)
+        _add_row(
+            tc_form,
+            "Trunk Center (m):",
+            tc_center_row,
+            metadata.FIELD_TOOLTIPS["tree_collision_center"],
+        )
+
+        self.root_tree_col_radius = QtWidgets.QDoubleSpinBox(self.root_tree_col_group)
+        self.root_tree_col_radius.setRange(0.001, 100.0)
+        self.root_tree_col_radius.setDecimals(4)
+        self.root_tree_col_radius.setSingleStep(0.05)
+        self.root_tree_col_radius.setValue(0.25)
+        self.root_tree_col_radius.valueChanged.connect(self._on_root_edited)
+        _add_row(
+            tc_form,
+            "Trunk Radius (m):",
+            self.root_tree_col_radius,
+            metadata.FIELD_TOOLTIPS["tree_collision_radius"],
+        )
+
+        self.root_tree_col_bbox_label = QtWidgets.QLabel(
+            "(auto AABB on export)", self.root_tree_col_group
+        )
+        self.root_tree_col_bbox_label.setWordWrap(True)
+        _add_row(
+            tc_form,
+            "Collision AABB (m):",
+            self.root_tree_col_bbox_label,
+            "Cached companion collision overall tree AABB in game metres (updated from exported meshes when geometry changes).",
+        )
+        layout.addWidget(self.root_tree_col_group)
+
         # LOD table section
         self.lod_section_group = QtWidgets.QGroupBox("LODs under Active Root", inner)
         _set_tip(
@@ -656,6 +769,31 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             _add_row(mmn_form, f"Material {idx + 1}:", ed, metadata.FIELD_TOOLTIPS["material_names"])
             self.mesh_mat_name_edits.append(ed)
         layout.addWidget(self.mesh_mat_names_group)
+
+        # Shogun 2 Tree Bone 1 Pivot (M1 translation, game metres)
+        self.mesh_s2_pivot_group = QtWidgets.QGroupBox(
+            "Shogun 2 Tree Bone 1 Pivot (M1, metres)", inner
+        )
+        _set_tip(self.mesh_s2_pivot_group, metadata.FIELD_TOOLTIPS["s2_bone1_pivot"])
+        s2p_form = QtWidgets.QFormLayout(self.mesh_s2_pivot_group)
+        s2p_row = QtWidgets.QHBoxLayout()
+        self.mesh_s2_m1_tx = QtWidgets.QDoubleSpinBox(self.mesh_s2_pivot_group)
+        self.mesh_s2_m1_ty = QtWidgets.QDoubleSpinBox(self.mesh_s2_pivot_group)
+        self.mesh_s2_m1_tz = QtWidgets.QDoubleSpinBox(self.mesh_s2_pivot_group)
+        for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
+            sp.setRange(-1000.0, 1000.0)
+            sp.setDecimals(4)
+            sp.setSingleStep(0.05)
+            sp.valueChanged.connect(self._on_mesh_edited)
+            _set_tip(sp, metadata.FIELD_TOOLTIPS["s2_bone1_pivot"])
+            s2p_row.addWidget(sp, 1)
+        _add_row(
+            s2p_form,
+            "M1 Pivot XYZ (m):",
+            s2p_row,
+            metadata.FIELD_TOOLTIPS["s2_bone1_pivot"],
+        )
+        layout.addWidget(self.mesh_s2_pivot_group)
 
         # Texture slots section
         self.mesh_tex_group = QtWidgets.QGroupBox("Texture Slots", inner)
@@ -1013,6 +1151,17 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.root_ap_count_label.setText("0")
             self.root_mat_names_group.setVisible(False)
             self.root_params_group.setVisible(False)
+            self.root_tree_col_group.setVisible(False)
+            self.root_tree_col_check.setEnabled(False)
+            self.root_tree_col_check.setChecked(False)
+            for sp in (
+                self.root_tree_col_cx,
+                self.root_tree_col_cy,
+                self.root_tree_col_cz,
+                self.root_tree_col_radius,
+            ):
+                sp.setEnabled(False)
+            self.root_tree_col_bbox_label.setText("(auto AABB on export)")
             self._set_row_visible(self._root_form_rows, "has_attachment", False)
             return
 
@@ -1039,6 +1188,37 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.root_skel_edit.setText(rs.skeleton_name)
         self.root_ap_count_label.setText(str(len(rs.attach_points)))
         self.root_has_attach_check.setChecked(bool(rs.has_attachment))
+
+        show_tc = "tree_collision" in caps
+        self.root_tree_col_group.setVisible(show_tc)
+        self.root_tree_col_check.setEnabled(enabled and show_tc)
+        tc_on = bool(rs.has_tree_collision)
+        self.root_tree_col_check.setChecked(tc_on)
+        c = list(rs.tree_collision_center) + [0.0, 0.0, 0.0]
+        self.root_tree_col_cx.setValue(float(c[0]))
+        self.root_tree_col_cy.setValue(float(c[1]))
+        self.root_tree_col_cz.setValue(float(c[2]))
+        self.root_tree_col_radius.setValue(float(rs.tree_collision_radius))
+        for sp in (
+            self.root_tree_col_cx,
+            self.root_tree_col_cy,
+            self.root_tree_col_cz,
+            self.root_tree_col_radius,
+        ):
+            sp.setEnabled(enabled and show_tc and tc_on)
+        bmin = list(rs.tree_collision_bbox_min) + [0.0, 0.0, 0.0]
+        bmax = list(rs.tree_collision_bbox_max) + [0.0, 0.0, 0.0]
+        has_bbox = tc_on and (
+            any(abs(float(v)) > 1e-9 for v in bmin[:3])
+            or any(abs(float(v)) > 1e-9 for v in bmax[:3])
+        )
+        if has_bbox:
+            self.root_tree_col_bbox_label.setText(
+                f"[{bmin[0]:.3f}, {bmin[1]:.3f}, {bmin[2]:.3f}] .. "
+                f"[{bmax[0]:.3f}, {bmax[1]:.3f}, {bmax[2]:.3f}]"
+            )
+        else:
+            self.root_tree_col_bbox_label.setText("(auto AABB on export)")
 
         for i, ed in enumerate(self.root_mat_name_edits):
             ed.setText(rs.material_names[i] if i < len(rs.material_names) else "")
@@ -1124,6 +1304,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.mesh_filters_edit,
             self.mesh_matrix_idx_spin,
             self.mesh_parent_matrix_idx_spin,
+            self.mesh_s2_m1_tx,
+            self.mesh_s2_m1_ty,
+            self.mesh_s2_m1_tz,
             self.tex_table,
             self.btn_tex_add,
             self.btn_tex_remove,
@@ -1139,6 +1322,9 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if node is None:
             self.mesh_node_label.setText("(no mesh selected)")
             self.mesh_model_name_edit.setText("")
+            self.mesh_s2_pivot_group.setVisible(False)
+            for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
+                sp.setValue(0.0)
             for ed in self.mesh_mat_name_edits:
                 ed.setText("")
             return
@@ -1176,6 +1362,15 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.mesh_filters_edit.setText(ms.filters)
         self.mesh_matrix_idx_spin.setValue(int(ms.matrix_index))
         self.mesh_parent_matrix_idx_spin.setValue(int(ms.parent_matrix_index))
+
+        show_s2_pivot = _is_s2_tree_matrix_mesh(ms, container, version)
+        self.mesh_s2_pivot_group.setVisible(show_s2_pivot)
+        tx, ty, tz = _read_s2_m1_translation(ms)
+        self.mesh_s2_m1_tx.setValue(tx)
+        self.mesh_s2_m1_ty.setValue(ty)
+        self.mesh_s2_m1_tz.setValue(tz)
+        for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
+            sp.setEnabled(enabled and show_s2_pivot)
 
         for i, ed in enumerate(self.mesh_mat_name_edits):
             ed.setText(ms.material_names[i] if i < len(ms.material_names) else "")
@@ -1305,6 +1500,14 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             rs.has_attachment = bool(self.root_has_attach_check.isChecked())
         if "material_names" in caps:
             rs.material_names = [ed.text().strip() for ed in self.root_mat_name_edits]
+        if "tree_collision" in caps and not self.root_tree_col_group.isHidden():
+            rs.has_tree_collision = bool(self.root_tree_col_check.isChecked())
+            rs.tree_collision_center = [
+                float(self.root_tree_col_cx.value()),
+                float(self.root_tree_col_cy.value()),
+                float(self.root_tree_col_cz.value()),
+            ]
+            rs.tree_collision_radius = float(self.root_tree_col_radius.value())
         metadata.write_root_settings(self.backend, self._current_root, rs)
         self.refresh_from_selection()
 
@@ -1464,6 +1667,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         caps = capabilities.object_caps(container, version, is_attachment=is_att)
 
+        was_s2_pivot = not self.mesh_s2_pivot_group.isHidden()
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
         if "model_name" in caps:
             ms.model_name = self.mesh_model_name_edit.text().strip()
@@ -1497,7 +1701,30 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             ms.parent_matrix_index = int(self.mesh_parent_matrix_idx_spin.value())
         if "material_names" in caps:
             ms.material_names = [ed.text().strip() for ed in self.mesh_mat_name_edits]
+
+        show_s2_pivot = _is_s2_tree_matrix_mesh(ms, container, version)
+        if was_s2_pivot and show_s2_pivot:
+            _write_s2_m1_translation(
+                ms,
+                self.mesh_s2_m1_tx.value(),
+                self.mesh_s2_m1_ty.value(),
+                self.mesh_s2_m1_tz.value(),
+            )
+
         metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+
+        if show_s2_pivot != was_s2_pivot:
+            self.mesh_s2_pivot_group.setVisible(show_s2_pivot)
+            tx, ty, tz = _read_s2_m1_translation(ms)
+            self._syncing = True
+            try:
+                self.mesh_s2_m1_tx.setValue(tx)
+                self.mesh_s2_m1_ty.setValue(ty)
+                self.mesh_s2_m1_tz.setValue(tz)
+                for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
+                    sp.setEnabled(show_s2_pivot)
+            finally:
+                self._syncing = False
 
     def action_copy_mesh_settings(self) -> None:
         """Copy MeshSettings from the primary selected mesh to all other selected meshes."""
@@ -1608,16 +1835,16 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if self._current_mesh is None:
             return
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
-        alpha_mode = (
-            "TRANSPARENT"
-            if metadata.is_shogun2_grass_settings(ms)
-            else ms.alpha_mode
+        preview_tex, preview_alpha = materials.preview_textures_and_alpha(
+            metadata.resolved_shogun2_material_id(ms),
+            [(s.type_as_int(), s.path) for s in ms.textures],
+            ms.alpha_mode,
         )
         mat = materials.build_material(
             backend=self.backend,
             name=ms.model_name or self.backend.get_node_name(self._current_mesh),
-            textures=[(s.type_as_int(), s.path) for s in ms.textures],
-            alpha_mode=alpha_mode,
+            textures=preview_tex,
+            alpha_mode=preview_alpha,
             texture_root=self.get_texture_root(),
         )
         self.backend.assign_material(self._current_mesh, mat)
@@ -1731,9 +1958,11 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                 if sel:
                     self.backend.set_selection(sel)
                 self.refresh_from_selection()
+                col_suffix = " (+ .collision)" if stats.get("collision") else ""
                 self._append_log(
                     f"Imported {stats['files']} RMV2 files: "
-                    f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+                    f"{stats['lods']} LODs, {stats['meshes']} meshes, "
+                    f"{stats['triangles']} tris{col_suffix}."
                 )
             else:
                 root, stats, warnings = import_rmv2.import_file(
@@ -1743,9 +1972,11 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                 if sel:
                     self.backend.set_selection(sel)
                 self.refresh_from_selection()
+                col_suffix = " (+ .collision)" if stats.get("collision") else ""
                 self._append_log(
                     f"Imported RMV2 '{os.path.basename(dlg.filepath())}': "
-                    f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+                    f"{stats['lods']} LODs, {stats['meshes']} meshes, "
+                    f"{stats['triangles']} tris{col_suffix}."
                 )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
@@ -1760,9 +1991,12 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             stats, warnings = export_rmv2.export_file(
                 self.backend, dlg.filepath(), dlg.get_options()
             )
+            col_bytes = int(stats.get("collision_bytes", 0) or 0)
+            col_suffix = f" (+ {col_bytes} B .collision)" if col_bytes else ""
             self._append_log(
                 f"Exported RMV2 '{os.path.basename(dlg.filepath())}': "
-                f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['bytes']} bytes."
+                f"{stats['lods']} LODs, {stats['meshes']} meshes, "
+                f"{stats['bytes']} bytes{col_suffix}."
             )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")

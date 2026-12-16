@@ -28,6 +28,9 @@ _ALL_RMV2_VERTEX_FORMATS: tuple[str, ...] = (
     "S2_STATIC_FLOAT",
     "S2_BOW_WAVE",
     "S2_GRASS",
+    "S2_TREE_V3",
+    "S2_TREE_LEGACY",
+    "S2_TREE_BILLBOARD",
 )
 
 _VMPF_VERTEX_FORMATS: tuple[str, ...] = (
@@ -45,6 +48,8 @@ def collection_caps(container: str, version: int) -> set[str]:
     v = int(version)
     if c == "RMV2":
         caps = {"lod_ladder", "lod_levels", "camera_distance", "auto_lods", "lod_overrides", "skeleton_name"}
+        if v in rf.SHOGUN2_VERSIONS:
+            caps.add("tree_collision")
         if v == 0:
             caps.discard("skeleton_name")
         if v >= 5:

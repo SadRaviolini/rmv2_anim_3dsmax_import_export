@@ -2,7 +2,7 @@
 
 A Python / PySide6 / NumPy plugin for Autodesk **3ds Max 2025 / 2026** that imports and exports Total War models, unit parts, and animations from **Empire** through **Warhammer III**:
 
-- **`.rigid_model_v2`**: versions `v0–v3` (Shogun 2 models & ground-clutter grass shader / Rome II 3D UI) and `v5–v8` (Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh)
+- **`.rigid_model_v2` / `.tree_mesh` / `.collision`**: versions `v0–v3` (Shogun 2 models, vegetation/trees & companion `.collision`, ground-clutter grass shader / Rome II 3D UI) and `v5–v8` (Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh)
 - **`.anim`**: versions `v0` (headerless Shogun 2 / Empire / Napoleon), `v1` (Shogun 2 / Empire / Napoleon), and `v4–v8` (Rome II through Warhammer III)
 - **`.animatable_rigid_model` & `.rigid_model`** (`v0–v5`): Empire, Napoleon, and Shogun 2 rigid props & jointed siege/ship assemblies
 - **`.variant_part_mesh`** (`v0, v2, v3`): Shogun 2 skinned unit parts, rigid LODs, and named prop libraries
@@ -36,6 +36,19 @@ Total War binary formats store positions and animation translations in **metres*
 - **28-Byte Binary Vertex Layout**: Preserves `half4` vertex positions (`w = 1.0`), full `float32` UV0 (`TEXCOORD0`), BGRA-swizzled lighting normals (`NORMAL0`), BGRA-swizzled per-triangle card face normals (`NORMAL1`, recomputed automatically in game space on export), and BGRA-swizzled vertex colours (`COLOR0`, with RGB albedo tint defaulting to white `(1, 1, 1)` on unpainted scratch meshes and **Vertex Alpha** channel `-2` controlling wind sway + specular intensity).
 - **Double-Sided Back-to-Back Cards**: Preserves unshared per-triangle corners (`index[k] == k`) and duplicate back-to-back winding required by Shogun 2's `CULL_BACK` grass shader.
 - **Seasonal Texture Stem Preview**: Resolves Shogun 2 grass base texture stems (such as `battleterrain/vegetation/climate/japan_deciduous/grass/grass`) to seasonal diffuse maps (`_su_diffuse`, `_sp_diffuse`, `_au_diffuse`, `_wi_diffuse`) in either **Texture Root Dir** or the imported `.rigid_model_v2` directory, with alpha cutout transparency enabled in viewport previews (and without loading `grass_normal.dds`).
+
+---
+
+## Shogun 2 Vegetation & Trees (`.rigid_model_v2`, `.tree_mesh`, `.collision`, `v0–v2`)
+
+- **All Vegetation Materials & Binary Layouts (`v0–v2`)**:
+  - **Tree Branches & Leaf Canopies (`v1/v2`)**: Material IDs `shogun2_tree_branch (43)` and `shogun2_tree_leaf (44)` with 60-byte `S2_TREE_V3` vertices (`pos0`, `pos1`, `normal`, `tangent`, `bitangent`, `uv`, `weights_and_bone`, `colour`—all IEEE 754 `float16` with no BGRA swizzling).
+  - **Legacy `.tree_mesh`, Shrubs & Burned Decals (`v0/v1`)**: Material IDs `shogun2_tree_branch_legacy (19)`, `shogun2_tree_leaf_legacy (20)`, and `shogun2_tree_decal (7)` with 52-byte `S2_TREE_LEGACY` vertices.
+  - **Tree Billboards (`v1/v2`)**: Material ID `shogun2_tree_billboard (8)` with 28-byte `S2_TREE_BILLBOARD` vertices and genuinely indexed multi-triangle silhouette cutouts (`vertex_count < index_count`).
+- **`M0`/`M1` Bind-Pose Reconstruction & Pivot Editing**: Reconstructs model-space positions on import via `(M0 * pos0) * w0 + (M1 * pos1) * w1` (handling full-weight leaf canopies in `pos1` and blended lower-trunk vertices), lets you inspect and edit Bone 1 `M1` pivot XYZ (metres) in the **Mesh & Textures** tab, and encodes `pos1` inversely on export.
+- **Wind Sway & Back-to-Back Leaf Cards**: Uses 3ds Max **Vertex Alpha** channel `-2` (`colour.a`: quadratic `a^2` horizontal sway plus vertical bobbing above `0.7`) and preserves unshared per-triangle corners (`index[k] == k`) so duplicate back-to-back `CULL_BACK` leaf cards keep their opposing winding and outward spherical vertex normals intact.
+- **Seasonal Diffuse + Normal Viewport Previews**: Resolves the single binary texture stem to seasonal diffuse (`_su/_sp/_au/_wi_diffuse`) and normal (`_su/_sp/_au/_wi_normal` or `_normal`) maps on branches (opaque), leaves, and decals (alpha cutout), while tree billboards use diffuse-only alpha cutout previews with no normal map.
+- **Companion `.rigid_model_v2.collision` (`CLSN` v1, 48B)**: Automatically imports companion `.rigid_model_v2.collision` trunk cylinder center/radius and tree AABB into the **Model & LODs** tab and writes an updated `.collision` file with recomputed union AABB on `.rigid_model_v2` export (skipped automatically for `.tree_mesh` exports).
 
 ---
 

@@ -2454,6 +2454,254 @@ class TestShogun2File(unittest.TestCase):
         self.assertEqual(rf._shogun2_vertex_format(28, rf.MAT_S2_GRASS), rf.VF_S2_GRASS)
         self.assertEqual(rf._shogun2_vertex_format(28, 21), rf.VF_S2_STATIC_NO_UV2)
 
+    def test_shogun2_vegetation_all_12_variants_and_verbatim_vectors(self):
+        """Verify verbatim oak_a hex vectors, all 12 spec variants, M0/M1 inverse encoding,
+        stride disambiguation, and companion CLSN v1 tree collision binary roundtrip."""
+        m0 = rf.IDENTITY_3X4
+        m1 = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.4378, 0.0, 0.0, 1.0, 0.0)
+
+        # 1) Verbatim 60B leaf canopy vertex (oak_a LOD0 G0 V0, matType 44)
+        leaf_raw = bytes.fromhex(
+            "00 00 00 00 00 00 00 3C  54 3C A7 46 8D BD 00 3C  5F AC 83 3A 9E B8 00 00 "
+            "34 B4 59 38 61 3A 00 00  B3 BB 98 B2 A7 B1 00 00  3D 37 79 36 "
+            "00 00 00 3C 00 40 00 00  00 3C 00 3C 00 3C 0B 31"
+        )
+        leaf_dec = rf.decode_vertices(
+            leaf_raw, 0, 1, 60, rf.VF_S2_TREE_V3, 2, bone_matrices=(m0, m1)
+        )
+        np.testing.assert_allclose(
+            leaf_dec.positions[0], [1.0820, 7.0901, -1.3877], atol=1e-3
+        )
+        np.testing.assert_allclose(
+            leaf_dec.normals[0], [-0.0683, 0.8140, -0.5771], atol=1e-3
+        )
+        np.testing.assert_allclose(
+            leaf_dec.tangents[0], [-0.2627, 0.5435, 0.7974], atol=1e-3
+        )
+        np.testing.assert_allclose(
+            leaf_dec.binormals[0], [-0.9624, -0.2061, -0.1766], atol=1e-3
+        )
+        np.testing.assert_allclose(leaf_dec.uv0[0], [0.4524, 0.4045], atol=1e-3)
+        np.testing.assert_allclose(
+            leaf_dec.extras["weights_and_bone"][0], [0.0, 1.0, 2.0, 0.0], atol=1e-3
+        )
+        np.testing.assert_allclose(leaf_dec.colours[0], [1.0, 1.0, 1.0, 0.1576], atol=1e-3)
+
+        # 2) Verbatim 60B mixed-weight lower trunk vertex (oak_a LOD0 G1 V788, matType 43)
+        branch_raw = bytes.fromhex(
+            "C3 32 AA 31 47 38 00 3C  C3 32 2D B4 47 38 00 3C  99 37 9D 37 EC 39 00 00 "
+            "F3 3A 35 B6 EE B4 00 00  7F B0 51 BA C8 38 00 00  B0 3B D4 3F "
+            "66 3A 66 32 00 3C 00 40  00 3C 00 3C 00 3C F4 2A"
+        )
+        branch_dec = rf.decode_vertices(
+            branch_raw, 0, 1, 60, rf.VF_S2_TREE_V3, 2, bone_matrices=(m0, m1)
+        )
+        np.testing.assert_allclose(
+            branch_dec.positions[0], [0.2113, 0.1770, 0.5347], atol=1e-3
+        )
+        np.testing.assert_allclose(
+            branch_dec.normals[0], [0.4749, 0.4758, 0.7402], atol=1e-3
+        )
+        np.testing.assert_allclose(
+            branch_dec.tangents[0], [0.8687, -0.3879, -0.3081], atol=1e-3
+        )
+        np.testing.assert_allclose(
+            branch_dec.binormals[0], [-0.1405, -0.7896, 0.5977], atol=1e-3
+        )
+        np.testing.assert_allclose(branch_dec.uv0[0], [0.9609, 1.9570], atol=1e-3)
+        np.testing.assert_allclose(
+            branch_dec.extras["weights_and_bone"][0], [0.7998, 0.2000, 1.0, 2.0], atol=1e-3
+        )
+        np.testing.assert_allclose(branch_dec.colours[0], [1.0, 1.0, 1.0, 0.0543], atol=1e-3)
+
+        # 3) Verbatim 28B tree billboard vertex (oak_a LOD3 G0 V0, matType 8)
+        bb_raw = bytes.fromhex(
+            "D9 C7 5D 4D B1 30 00 3C  21 B7 18 3B E9 2F 00 00  86 34 73 A4  00 00 00 00 00 00 00 00"
+        )
+        bb_dec = rf.decode_vertices(bb_raw, 0, 1, 28, rf.VF_S2_TREE_BILLBOARD, 2)
+        np.testing.assert_allclose(bb_dec.positions[0], [-7.8477, 21.4531, 0.1466], atol=1e-3)
+        np.testing.assert_allclose(bb_dec.normals[0], [-0.4456, 0.8867, 0.1236], atol=1e-3)
+        np.testing.assert_allclose(bb_dec.uv0[0], [0.2827, -0.0174], atol=1e-3)
+        np.testing.assert_allclose(bb_dec.colours[0], [0.0, 0.0, 0.0, 0.0], atol=1e-6)
+
+        # 4) All 12 combinations across RMV2 v0/v1/v2 & .rigid_model_v2 / .tree_mesh
+        variants = [
+            ("v2_branch", 2, rf.MAT_S2_TREE_BRANCH, rf.VF_S2_TREE_V3, 60, 0x02D0, True),
+            ("v2_leaf", 2, rf.MAT_S2_TREE_LEAF, rf.VF_S2_TREE_V3, 60, 0x02D0, True),
+            ("v2_billboard", 2, rf.MAT_S2_TREE_BILLBOARD, rf.VF_S2_TREE_BILLBOARD, 28, 0x0270, False),
+            ("v1_branch", 1, rf.MAT_S2_TREE_BRANCH, rf.VF_S2_TREE_V3, 60, 0x0290, True),
+            ("v1_leaf", 1, rf.MAT_S2_TREE_LEAF, rf.VF_S2_TREE_V3, 60, 0x0290, True),
+            ("v1_billboard", 1, rf.MAT_S2_TREE_BILLBOARD, rf.VF_S2_TREE_BILLBOARD, 28, 0x0230, False),
+            ("v1_shrub_leaf", 1, rf.MAT_S2_TREE_LEAF_LEGACY, rf.VF_S2_TREE_LEGACY, 52, 0x0290, True),
+            ("v0_shrub_decal", 0, rf.MAT_S2_TREE_DECAL, rf.VF_S2_TREE_LEGACY, 52, 0x0230, False),
+            ("v1_treemesh_branch", 1, rf.MAT_S2_TREE_BRANCH_LEGACY, rf.VF_S2_TREE_LEGACY, 52, 0x0290, True),
+            ("v1_treemesh_leaf", 1, rf.MAT_S2_TREE_LEAF_LEGACY, rf.VF_S2_TREE_LEGACY, 52, 0x0290, True),
+            ("v1_treemesh_bb", 1, rf.MAT_S2_TREE_BILLBOARD, rf.VF_S2_TREE_BILLBOARD, 28, 0x0230, False),
+            ("v0_treemesh_decal", 0, rf.MAT_S2_TREE_DECAL, rf.VF_S2_TREE_LEGACY, 52, 0x0230, False),
+        ]
+        for label, ver, mid, exp_fmt, exp_stride, exp_voff, has_mats in variants:
+            with self.subTest(variant=label):
+                mesh = rf.RmvMeshData.empty(3, 0)
+                mesh.positions = np.array(
+                    [[0.2, 1.5, -0.3], [0.8, 3.0, 0.4], [-0.5, 4.2, 0.9]],
+                    dtype=np.float32,
+                )
+                mesh.normals = np.tile(np.array([0.0, 0.8, 0.6], np.float32), (3, 1))
+                mesh.tangents = np.tile(np.array([1.0, 0.0, 0.0], np.float32), (3, 1))
+                mesh.binormals = np.tile(np.array([0.0, 0.6, -0.8], np.float32), (3, 1))
+                mesh.uv0 = np.array([[0.1, 0.2], [0.4, 0.6], [0.25, 0.8]], dtype=np.float32)
+                mesh.colours = (
+                    np.tile(np.array([0.0, 0.0, 0.0, 0.0], np.float32), (3, 1))
+                    if mid == rf.MAT_S2_TREE_BILLBOARD
+                    else np.tile(np.array([1.0, 1.0, 1.0, 0.35], np.float32), (3, 1))
+                )
+                if exp_fmt in (rf.VF_S2_TREE_V3, rf.VF_S2_TREE_LEGACY):
+                    wb_row = (
+                        [0.0, 1.0, 2.0, 0.0]
+                        if mid in (rf.MAT_S2_TREE_LEAF, rf.MAT_S2_TREE_LEAF_LEGACY)
+                        else [0.75, 0.25, 1.0, 2.0]
+                    )
+                    mesh.extras["weights_and_bone"] = np.tile(
+                        np.array(wb_row, np.float32), (3, 1)
+                    )
+                mesh.indices = np.array([0, 1, 2], dtype=np.uint16)
+
+                mat = rf.Shogun2Material.build(
+                    version=ver,
+                    material_id=mid,
+                    shader_name="rigid_default",
+                    texture_paths=("battleterrain/vegetation/climate/japan_lowland/trees/oak",),
+                    bone_index=None,
+                    texture_slots=1,
+                    bone_matrices=(m0, m1) if has_mats else None,
+                )
+                mat.vertex_format = exp_fmt
+                self.assertEqual(rf.vertex_stride(exp_fmt, ver), exp_stride)
+                self.assertEqual(rf._shogun2_vertex_format(exp_stride, mid), exp_fmt)
+
+                rmv = rf.RmvFile(
+                    version=ver,
+                    lods=[
+                        rf.RmvLod(
+                            camera_distance=40.0,
+                            lod_level=0,
+                            models=[
+                                rf.RmvModel(
+                                    material=mat,
+                                    mesh=mesh,
+                                    render_flag=0,
+                                    shader_name="rigid_default",
+                                )
+                            ],
+                        )
+                    ],
+                )
+                blob = rf.save(rmv)
+                first_off = struct.unpack_from("<4If", blob, 12)[3]
+                self.assertEqual(first_off, (12 + 20) if ver == 0 else (12 + 20 + 516))
+                v_off = struct.unpack_from("<2H5I", blob, first_off)[3]
+                self.assertEqual(v_off, exp_voff)
+
+                reloaded = rf.load(blob)
+                rm = reloaded.lods[0].models[0]
+                self.assertEqual(rm.material.material_id, mid)
+                self.assertEqual(rm.material.vertex_format, exp_fmt)
+                self.assertIsNone(rm.material.bone_index)
+                self.assertEqual(
+                    rm.material.texture_paths,
+                    ["battleterrain/vegetation/climate/japan_lowland/trees/oak"],
+                )
+                if has_mats:
+                    assert rm.material.bone_matrices is not None
+                    np.testing.assert_allclose(rm.material.bone_matrices[1], m1, atol=1e-6)
+                else:
+                    self.assertIsNone(rm.material.bone_matrices)
+                np.testing.assert_allclose(rm.mesh.positions, mesh.positions, atol=1e-2)
+                self.assertEqual(rf.save(reloaded), blob)
+
+        # 5) Stride disambiguation
+        self.assertEqual(rf._shogun2_vertex_format(28, rf.MAT_S2_GRASS), rf.VF_S2_GRASS)
+        self.assertEqual(
+            rf._shogun2_vertex_format(28, rf.MAT_S2_TREE_BILLBOARD),
+            rf.VF_S2_TREE_BILLBOARD,
+        )
+        self.assertEqual(rf._shogun2_vertex_format(28, 21), rf.VF_S2_STATIC_NO_UV2)
+        for mid in (rf.MAT_S2_TREE_DECAL, rf.MAT_S2_TREE_BRANCH_LEGACY, rf.MAT_S2_TREE_LEAF_LEGACY):
+            self.assertEqual(rf._shogun2_vertex_format(52, mid), rf.VF_S2_TREE_LEGACY)
+        for mid in (rf.MAT_S2_TREE_BRANCH, rf.MAT_S2_TREE_LEAF):
+            self.assertEqual(rf._shogun2_vertex_format(60, mid), rf.VF_S2_TREE_V3)
+
+        # 6) Editing bone_matrices (M1.ty) on loaded VF_S2_TREE_V3 re-encodes pos1 inversely
+        leaf_mesh = rf.RmvMeshData.empty(3, 0)
+        leaf_mesh.positions = np.array(
+            [[1.0, 5.0, -1.0], [1.5, 6.0, 0.0], [0.5, 5.5, 1.0]], dtype=np.float32
+        )
+        leaf_mesh.normals = np.tile(np.array([0.0, 1.0, 0.0], np.float32), (3, 1))
+        leaf_mesh.tangents = np.tile(np.array([1.0, 0.0, 0.0], np.float32), (3, 1))
+        leaf_mesh.binormals = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (3, 1))
+        leaf_mesh.uv0 = np.tile(np.array([0.5, 0.5], np.float32), (3, 1))
+        leaf_mesh.colours = np.tile(np.array([1.0, 1.0, 1.0, 0.25], np.float32), (3, 1))
+        leaf_mesh.extras["weights_and_bone"] = np.tile(
+            np.array([0.0, 1.0, 2.0, 0.0], np.float32), (3, 1)
+        )
+        leaf_mesh.indices = np.array([0, 1, 2], dtype=np.uint16)
+        leaf_mat = rf.Shogun2Material.build(
+            version=2,
+            material_id=rf.MAT_S2_TREE_LEAF,
+            shader_name="rigid_default",
+            texture_paths=("battleterrain/vegetation/climate/japan_lowland/trees/oak",),
+            bone_matrices=(m0, m1),
+        )
+        leaf_mat.vertex_format = rf.VF_S2_TREE_V3
+        leaf_blob = rf.save(
+            rf.RmvFile(
+                version=2,
+                lods=[
+                    rf.RmvLod(
+                        camera_distance=40.0,
+                        lod_level=0,
+                        models=[rf.RmvModel(material=leaf_mat, mesh=leaf_mesh)],
+                    )
+                ],
+            )
+        )
+        edited_rmv = rf.load(leaf_blob)
+        edited_mod = edited_rmv.lods[0].models[0]
+        assert edited_mod.mesh.raw_block is not None
+        m1_shifted = (1.0, 0.0, 0.0, 0.25, 0.0, 1.0, 0.0, 1.25, 0.0, 0.0, 1.0, -0.5)
+        edited_mod.material.bone_matrices = (m0, m1_shifted)
+        edited_blob = rf.save(edited_rmv)
+        re_edited = rf.load(edited_blob)
+        re_mod = re_edited.lods[0].models[0]
+        np.testing.assert_allclose(re_mod.material.bone_matrices[1], m1_shifted, atol=1e-6)
+        np.testing.assert_allclose(re_mod.mesh.positions, leaf_mesh.positions, atol=1e-2)
+
+        # 7) Companion .rigid_model_v2.collision (CLSN v1) roundtrip & validation
+        oak_col = rf.TreeCollision(
+            center=(0.093, 0.0, 0.083),
+            radius=0.208,
+            bbox_min=(-7.848, -1.208, -6.237),
+            bbox_max=(7.733, 21.466, 4.233),
+        )
+        col_bytes = rf.save_tree_collision(oak_col)
+        self.assertEqual(len(col_bytes), 48)
+        self.assertEqual(col_bytes[:4], b"CLSN")
+        col_parsed = rf.load_tree_collision(col_bytes)
+        np.testing.assert_allclose(col_parsed.center, oak_col.center, atol=1e-6)
+        self.assertAlmostEqual(col_parsed.radius, oak_col.radius, places=6)
+        np.testing.assert_allclose(col_parsed.bbox_min, oak_col.bbox_min, atol=1e-6)
+        np.testing.assert_allclose(col_parsed.bbox_max, oak_col.bbox_max, atol=1e-6)
+        with self.assertRaises(rf.RmvFormatError):
+            rf.load_tree_collision(b"CLSN" + b"\x00" * 10)
+        with self.assertRaises(rf.RmvFormatError):
+            rf.load_tree_collision(b"BAD!" + col_bytes[4:])
+        with self.assertRaises(rf.RmvFormatError):
+            rf.load_tree_collision(struct.pack("<4sI10f", b"CLSN", 2, *([0.0] * 10)))
+        with self.assertRaises(rf.RmvFormatError):
+            rf.load_tree_collision(
+                struct.pack("<4sI10f", b"CLSN", 1, float("nan"), *([0.0] * 9))
+            )
+
 
 # ---------------------------------------------------------------------------
 # Shogun 2: .animatable_rigid_model
