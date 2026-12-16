@@ -87,10 +87,10 @@ VERTEX_FORMAT_ITEMS = [
     ("CINEMATIC", "Cinematic", "4 bone influences per vertex"),
     ("POSITION16", "Position (float)", "Four float32 - position only, used by decals (16 bytes)"),
     ("POSITION_HALF", "Position (half)", "A half4 position and nothing else, under a terrain tile (8 bytes)"),
-    ("POSITION_UV", "Position+UV", "Position and one UV, no tangent frame (12 bytes)"),
-    ("GRASS", "Grass", "Position, float32 UVs and a byte tangent frame (28 bytes)"),
-    ("TREE_BILLBOARD", "Tree Billboard", "Position, normal and UV as halves, plus four unused (28 bytes)"),
-    ("VEGETATION", "Vegetation", "Trees and shrubs: half tangent frame, rest position and 8 wind weights (60 bytes)"),
+    ("POSITION_UV", "Position+UV", "Position and one UV, no tangent frame (12 bytes; used by Attila / Rome II tree billboards mat 89 with declared format 7)"),
+    ("GRASS", "Grass", "Attila / Rome II battle grass (mat 69): half4 pos, float2 UV, BGRA lighting normal, face normal & wind-alpha colour (28 bytes)"),
+    ("TREE_BILLBOARD", "Tree Billboard (28B)", "Position, normal and UV as halves, plus four unused (28 bytes)"),
+    ("VEGETATION", "Vegetation (60B)", "Attila / Rome II trees & shrubs (mat 74/75): float16 dual bone positions, TBN, UV, blend weights/bone IDs & RGBA wind-sway colour (60 bytes)"),
     ("SWAY", "Sway", "Wind-swayed props: half pos/normal/UV + colour alpha sway weight (20 bytes)"),
     ("COLLISION", "Collision", "Float32 position and normal, no UVs (24 bytes)"),
     ("S2_POSITION_UV", "Shogun 2 Position+UV", "Position and one UV only, no tangent frame (12 bytes)"),
@@ -117,7 +117,7 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "container": "Target Total War file container format when exporting or editing metadata for this asset.",
     "version": "Binary format version written when exporting this asset container.",
     "skeleton_name": (
-        "Name of the matching game skeleton (for example 'humanoid01' or 'man_shogun'); "
+        "Name of the matching game skeleton (for example 'humanoid01', 'man_shogun', or 'tree' for Attila trees); "
         "written into the file header/trailer so the engine can bind or animate the mesh."
     ),
     "source": "Choose whether to export the RMV2 root helper containing the selection, or only the selected meshes.",
@@ -177,6 +177,54 @@ FIELD_TOOLTIPS: dict[str, str] = {
         "Shogun 2 tree Bone 1 upper-trunk/canopy pivot offset (M1 translation in game metres, Y-up) "
         "stored inside branch (43/19) and leaf (44/20) material headers."
     ),
+    "import_tech_cs2_vfx": (
+        "Also create 3ds Max Point helpers under a TechVFX group for fire/smoke emitters "
+        "loaded from a companion <stem>_tech.cs2.parsed file (Attila / Rome II vegetation)."
+    ),
+    "write_tech_cs2": (
+        "Write companion <stem>_tech.cs2.parsed (lowest 3D LOD collision hull + fire VFX emitters) "
+        "alongside exported Attila / Rome II vegetation RMV2 files when enabled on the Model Root."
+    ),
+    "tech_cs2_enabled": (
+        "Enable companion <stem>_tech.cs2.parsed export for this Attila / Rome II vegetation Root helper."
+    ),
+    "tech_cs2_spawn_vfx": (
+        "Spawn or select 3ds Max Point helpers under TechVFX so you can move/edit fire VFX emitters in the viewport."
+    ),
+    "tech_cs2_auto_vfx": (
+        "Auto-generate 2 default fire/smoke VFX emitters placed inside the tree's 3D bounding box."
+    ),
+    "attila_billboard_generate": (
+        "Generate or update a vanilla-spec 4-vertex Attila distant billboard quad (mat 89, declared VF 7, "
+        "u in [0, 0.25]) on the furthest LOD from the 3D LODs' bounding cylinder."
+    ),
+    "attila_tint_colours": (
+        "Three per-instance RGB tint palette colours stored in WeightedMaterial vec4_params indices 1, 2, 3 "
+        "(read by Attila tree, tree_leaf, and tree_billboard_material shaders)."
+    ),
+    "attila_bone1_offset": (
+        "Attila / Rome II tree Bone 1 fall-pivot offset (dx, dy, dz in game metres, Y-up) encoded between "
+        "pos0 and pos1 in the 60-byte VEGETATION vertex buffer."
+    ),
+    "attila_veg_preset": (
+        "Apply standard Attila / Rome II vegetation settings (material ID, vertex format, shader, texture slots, "
+        "and default tint colours) to the selected mesh(es)."
+    ),
+    "tree_meta_coll_center": (
+        "Tree collision center (CollX, CollY, CollZ in metres, Y-up) from battleterrain/vegetation/trees/tree_metadata.txt."
+    ),
+    "tree_meta_coll_height": (
+        "Tree collision cylinder height (CollHeight in metres) for tree_metadata.txt."
+    ),
+    "tree_meta_coll_radius": (
+        "Tree collision cylinder radius (CollRadius in metres) for tree_metadata.txt."
+    ),
+    "tree_meta_burnable": (
+        "Whether this tree can catch fire in battle (Burnable column in tree_metadata.txt)."
+    ),
+    "tree_meta_copy_row": (
+        "Copy the formatted tab-separated tree_metadata.txt row for this tree to the clipboard."
+    ),
     "anim_mode": "Choose between auto-detecting skeleton vs. animation, creating a new skeleton hierarchy, or applying keys to an existing skeleton.",
     "anim_export_mode": "Export the full timeline animation frame range, or export a 2-frame static bind pose matching CA skeleton files.",
     "anim_import_animation": "Also key animation frames on frame 0+ when importing a file detected as a bind-pose skeleton.",
@@ -190,7 +238,8 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "model_name": "Part/mesh name written inside the RMV2 material header (up to 31 characters).",
     "vertex_format": "Vertex buffer layout and bone influence count for this mesh.",
     "material_id": (
-        "CA ModelMaterialEnum shader/material identifier (RMV2 v5+ weighted materials, "
+        "CA ModelMaterialEnum shader/material identifier (RMV2 v5+ weighted materials such as "
+        "'tree (74)', 'tree_leaf (75)', 'tree_billboard_material (89)', 'grass (69)', "
         "or Shogun 2 materials such as 'shogun2_grass (3)', 'shogun2_tree_branch (43)', "
         "'shogun2_tree_leaf (44)', 'shogun2_tree_billboard (8)', 'shogun2_tree_branch_legacy (19)', "
         "'shogun2_tree_leaf_legacy (20)', 'shogun2_tree_decal (7)')."
@@ -417,6 +466,32 @@ def _float_vec3(raw: Any, default: tuple[float, float, float] = (0.0, 0.0, 0.0))
         return [float(v) for v in default]
 
 
+def _sanitize_vfx_emitters(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    ident = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "action_vfx_fire_smoke_small_loop") or "action_vfx_fire_smoke_small_loop")
+        mat = item.get("matrix")
+        if isinstance(mat, (list, tuple)) and len(mat) == 16:
+            try:
+                matrix = [float(v) for v in mat]
+            except (TypeError, ValueError):
+                matrix = list(ident)
+        else:
+            matrix = list(ident)
+        out.append({"name": name, "matrix": matrix})
+    return out
+
+
 @dataclass
 class RootSettings(_JsonMixin):
     is_rmv2_root: bool = True
@@ -437,6 +512,12 @@ class RootSettings(_JsonMixin):
     tree_collision_radius: float = 0.25
     tree_collision_bbox_min: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     tree_collision_bbox_max: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    has_tech_cs2: bool = False
+    tech_cs2_vfx_emitters: list[dict[str, Any]] = field(default_factory=list)
+    tree_meta_coll_center: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    tree_meta_coll_height: float = 0.0
+    tree_meta_coll_radius: float = 0.0
+    tree_meta_burnable: bool = True
     node_kind: str = "ROOT"
 
     @classmethod
@@ -469,6 +550,12 @@ class RootSettings(_JsonMixin):
             tree_collision_radius=float(data.get("tree_collision_radius", 0.25)),
             tree_collision_bbox_min=_float_vec3(data.get("tree_collision_bbox_min")),
             tree_collision_bbox_max=_float_vec3(data.get("tree_collision_bbox_max")),
+            has_tech_cs2=bool(data.get("has_tech_cs2", False)),
+            tech_cs2_vfx_emitters=_sanitize_vfx_emitters(data.get("tech_cs2_vfx_emitters")),
+            tree_meta_coll_center=_float_vec3(data.get("tree_meta_coll_center")),
+            tree_meta_coll_height=float(data.get("tree_meta_coll_height", 0.0)),
+            tree_meta_coll_radius=float(data.get("tree_meta_coll_radius", 0.0)),
+            tree_meta_burnable=bool(data.get("tree_meta_burnable", True)),
             node_kind=str(data.get("node_kind", "ROOT")),
         )
 
@@ -743,6 +830,152 @@ def is_shogun2_vegetation_settings(settings: MeshSettings | None) -> bool:
     return settings.vertex_format in ("S2_TREE_V3", "S2_TREE_LEGACY", "S2_TREE_BILLBOARD")
 
 
+DEFAULT_ATTILA_TINTS: tuple[tuple[float, float, float, float], ...] = (
+    (1.0, 1.0, 1.0, 1.0),
+    (1.0, 1.0, 1.0, 1.0),
+    (1.0, 1.0, 1.0, 1.0),
+)
+
+
+def resolved_attila_material_id(settings: MeshSettings | None) -> int | None:
+    """Resolve explicit Attila / Rome II vegetation/grass material ID or infer from vertex format."""
+    if settings is None:
+        return None
+    if settings.material_id == "OTHER":
+        mid = int(settings.material_id_raw)
+        return mid if mid in rf.ATTILA_VEG_MATERIAL_IDS else None
+    if settings.material_id != "AUTO" and settings.material_id in rf.MATERIAL_IDS:
+        mid = int(rf.MATERIAL_IDS[settings.material_id])
+        return mid if mid in rf.ATTILA_VEG_MATERIAL_IDS else None
+    return {
+        "VEGETATION": rf.MAT_TREE,
+        "GRASS": rf.MAT_GRASS,
+    }.get(settings.vertex_format)
+
+
+def is_attila_veg_tree_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` configures an Attila / Rome II tree or shrub (mat 74/75 or VF_VEGETATION)."""
+    if settings is None:
+        return False
+    mid = resolved_attila_material_id(settings)
+    if mid in rf.ATTILA_VEG_TREE_MATERIAL_IDS:
+        return True
+    return settings.vertex_format == "VEGETATION"
+
+
+def is_attila_grass_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` configures Attila / Rome II battle grass (mat 69 or VF_GRASS)."""
+    if settings is None:
+        return False
+    mid = resolved_attila_material_id(settings)
+    if mid == rf.MAT_GRASS:
+        return True
+    return settings.vertex_format == "GRASS"
+
+
+def is_attila_billboard_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` configures an Attila / Rome II distant tree billboard (mat 89)."""
+    if settings is None:
+        return False
+    return resolved_attila_material_id(settings) == rf.MAT_TREE_BILLBOARD
+
+
+def is_attila_tint_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` uses Attila vegetation tint vec4_params (mat 74, 75, or 89)."""
+    if settings is None:
+        return False
+    mid = resolved_attila_material_id(settings)
+    if mid in rf.ATTILA_VEG_TINT_MATERIAL_IDS:
+        return True
+    return settings.vertex_format == "VEGETATION"
+
+
+def is_attila_vegetation_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` configures any Attila / Rome II vegetation or battle grass mesh."""
+    return (
+        is_attila_veg_tree_settings(settings)
+        or is_attila_billboard_settings(settings)
+        or is_attila_grass_settings(settings)
+    )
+
+
+def _load_extra_dict(settings: MeshSettings) -> dict[str, Any]:
+    if not settings.extra_json:
+        return {}
+    try:
+        parsed = json.loads(settings.extra_json)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def get_attila_tint_colours(settings: MeshSettings) -> list[list[float]]:
+    """Read the 3 Attila vegetation tint palette RGBA colours (`vec4_params` indices 1, 2, 3)."""
+    extra = _load_extra_dict(settings)
+    raw_params = extra.get("vec4_params")
+    by_idx: dict[int, list[float]] = {}
+    if isinstance(raw_params, list):
+        for entry in raw_params:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                try:
+                    idx = int(entry[0])
+                    vals = entry[1]
+                    if isinstance(vals, (list, tuple)) and len(vals) >= 4:
+                        by_idx[idx] = [float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3])]
+                except (TypeError, ValueError):
+                    continue
+    return [
+        list(by_idx.get(i + 1, DEFAULT_ATTILA_TINTS[i]))
+        for i in range(3)
+    ]
+
+
+def set_attila_tint_colours(
+    settings: MeshSettings,
+    tints: list[list[float]] | tuple[tuple[float, ...], ...],
+) -> None:
+    """Write the 3 Attila vegetation tint palette colours into `vec4_params` indices 1, 2, 3."""
+    extra = _load_extra_dict(settings)
+    raw_params = extra.get("vec4_params")
+    other: list[list[Any]] = []
+    if isinstance(raw_params, list):
+        for entry in raw_params:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                try:
+                    if int(entry[0]) in (1, 2, 3):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+                other.append(list(entry))
+    new_tints: list[list[Any]] = []
+    for i in range(3):
+        src = tints[i] if i < len(tints) else DEFAULT_ATTILA_TINTS[i]
+        rgba = [float(src[c]) if c < len(src) else 1.0 for c in range(4)]
+        new_tints.append([i + 1, rgba])
+    extra["vec4_params"] = new_tints + other
+    settings.extra_json = json.dumps(extra)
+
+
+def get_attila_bone1_offset(settings: MeshSettings) -> list[float]:
+    """Read Attila Bone 1 fall-pivot offset `(dx, dy, dz)` in game metres from `extra_json`."""
+    extra = _load_extra_dict(settings)
+    return _float_vec3(extra.get("attila_bone1_offset"), (0.0, 0.0, 0.0))
+
+
+def set_attila_bone1_offset(
+    settings: MeshSettings,
+    offset: list[float] | tuple[float, float, float],
+) -> None:
+    """Persist Attila Bone 1 fall-pivot offset `(dx, dy, dz)` in game metres inside `extra_json`."""
+    extra = _load_extra_dict(settings)
+    vec = _float_vec3(list(offset), (0.0, 0.0, 0.0))
+    if any(abs(v) > 1e-6 for v in vec):
+        extra["attila_bone1_offset"] = vec
+    else:
+        extra.pop("attila_bone1_offset", None)
+    settings.extra_json = json.dumps(extra) if extra else ""
+
+
 def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> None:
     """Populate missing core texture slots once for scratch/uninitialized meshes."""
     if settings.textures_initialized:
@@ -785,6 +1018,31 @@ def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> 
                 settings.textures.append(
                     TextureSlot.from_int(rf.TEXTURE_TYPE_DIFFUSE, default_stem)
                 )
+            settings.textures_initialized = True
+            return
+        if is_attila_vegetation_settings(settings):
+            att_mid = resolved_attila_material_id(settings)
+            present = {slot.type_as_int() for slot in settings.textures}
+            if att_mid == rf.MAT_TREE_BILLBOARD:
+                defaults = (
+                    (rf.TEXTURE_TYPE_DIFFUSE, "commontextures/default_grey.dds"),
+                )
+            elif att_mid == rf.MAT_GRASS:
+                defaults = (
+                    (rf.TEXTURE_TYPE_DIFFUSE, "battleterrain/grass/textures/grass_diffuse.dds"),
+                    (11, "commontextures/test_gray.dds"),
+                    (12, "commontextures/test_gloss_map.dds"),
+                )
+            else:
+                defaults = (
+                    (rf.TEXTURE_TYPE_DIFFUSE, "commontextures/default_grey.dds"),
+                    (rf.TEXTURE_TYPE_NORMAL, "commontextures/default_normal.dds"),
+                    (11, "commontextures/test_gray.dds"),
+                    (12, "commontextures/test_gloss_map.dds"),
+                )
+            for tid, path in defaults:
+                if tid not in present:
+                    settings.textures.append(TextureSlot.from_int(tid, path))
             settings.textures_initialized = True
             return
     present = {slot.type_as_int() for slot in settings.textures}

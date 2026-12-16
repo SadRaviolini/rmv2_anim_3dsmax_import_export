@@ -460,6 +460,16 @@ class ImportRmv2Dialog(_BaseIoDialog):
         _set_tip(self.attach_empties_check, metadata.FIELD_TOOLTIPS["create_attach_empties"])
         form.addRow("", self.attach_empties_check)
 
+        self.import_tech_cs2_vfx_check = QtWidgets.QCheckBox(
+            "Import _tech.cs2.parsed Fire VFX helpers (Attila / Rome II)", self
+        )
+        self.import_tech_cs2_vfx_check.setChecked(False)
+        _set_tip(
+            self.import_tech_cs2_vfx_check,
+            metadata.FIELD_TOOLTIPS["import_tech_cs2_vfx"],
+        )
+        form.addRow("", self.import_tech_cs2_vfx_check)
+
         self.create_smoothing_groups_check = QtWidgets.QCheckBox(
             "Create 3ds Max smoothing groups", self
         )
@@ -503,6 +513,7 @@ class ImportRmv2Dialog(_BaseIoDialog):
         helpers_on = bool(self.create_helpers_check.isChecked())
         self.combine_lod_subobjects_check.setEnabled(not helpers_on)
         self.attach_empties_check.setEnabled(helpers_on)
+        self.import_tech_cs2_vfx_check.setEnabled(helpers_on)
 
     def _restore_dialog_settings(self) -> None:
         super()._restore_dialog_settings()
@@ -545,6 +556,10 @@ class ImportRmv2Dialog(_BaseIoDialog):
         if qs.contains(self._settings_key("create_attach_empties")):
             self.attach_empties_check.setChecked(
                 _qs_bool(qs, self._settings_key("create_attach_empties"), False)
+            )
+        if qs.contains(self._settings_key("import_tech_cs2_vfx")):
+            self.import_tech_cs2_vfx_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_tech_cs2_vfx"), False)
             )
         if qs.contains(self._settings_key("create_smoothing_groups")):
             self.create_smoothing_groups_check.setChecked(
@@ -597,6 +612,10 @@ class ImportRmv2Dialog(_BaseIoDialog):
             bool(self.attach_empties_check.isChecked()),
         )
         qs.setValue(
+            self._settings_key("import_tech_cs2_vfx"),
+            bool(self.import_tech_cs2_vfx_check.isChecked()),
+        )
+        qs.setValue(
             self._settings_key("create_smoothing_groups"),
             bool(self.create_smoothing_groups_check.isChecked()),
         )
@@ -630,6 +649,8 @@ class ImportRmv2Dialog(_BaseIoDialog):
             "combine_lod_subobjects": (not helpers_on)
             and bool(self.combine_lod_subobjects_check.isChecked()),
             "create_attach_empties": bool(self.attach_empties_check.isChecked()),
+            "import_tech_cs2_vfx": helpers_on
+            and bool(self.import_tech_cs2_vfx_check.isChecked()),
             "create_smoothing_groups": bool(
                 self.create_smoothing_groups_check.isChecked()
             ),
@@ -742,6 +763,16 @@ class ExportRmv2Dialog(_BaseIoDialog):
         )
         form.addRow("", self.write_tree_collision_check)
 
+        self.write_tech_cs2_check = QtWidgets.QCheckBox(
+            "Write companion _tech.cs2.parsed (Attila / Rome II)", self
+        )
+        self.write_tech_cs2_check.setChecked(True)
+        _set_tip(
+            self.write_tech_cs2_check,
+            metadata.FIELD_TOOLTIPS["write_tech_cs2"],
+        )
+        form.addRow("", self.write_tech_cs2_check)
+
         self.auto_lods_check = QtWidgets.QCheckBox(
             "Generate lower LODs automatically from LOD0", self
         )
@@ -777,6 +808,7 @@ class ExportRmv2Dialog(_BaseIoDialog):
             "high_precision": bool(self.high_precision_check.isChecked()),
             "write_attach_points": bool(self.write_attach_check.isChecked()),
             "write_tree_collision": bool(self.write_tree_collision_check.isChecked()),
+            "write_tech_cs2": bool(self.write_tech_cs2_check.isChecked()),
             "auto_lods": bool(self.auto_lods_check.isChecked()),
             "auto_lod_count": int(self.auto_lod_count_spin.value()),
         }

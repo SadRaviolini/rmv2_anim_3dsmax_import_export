@@ -6,8 +6,9 @@ import json
 import os
 from typing import Any
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
+from tw_formats import cs2_parsed as cp
 from tw_formats import rmv2_format as rf
 
 from .. import (
@@ -119,6 +120,23 @@ def _write_s2_m1_translation(
     m1[11] = float(tz)
     extra["s2_bone_matrices"] = [m0, m1]
     ms.extra_json = json.dumps(extra)
+
+
+_ATTILA_PRESET_ITEMS: list[tuple[str, str, str]] = [
+    ("TREE", "Tree Bark (mat 74, VF 6)", "Attila / Rome II opaque tree trunk & branches (60B VEGETATION, default_dry)"),
+    ("LEAF", "Tree Leaf / Shrub (mat 75, VF 6)", "Attila / Rome II alpha-cutout canopy leaves & shrubs (60B VEGETATION, default_dry)"),
+    ("BILLBOARD", "Tree Billboard (mat 89, VF 7)", "Attila / Rome II 4-vertex distant tree billboard (12B POSITION_UV, declared VF 7, default)"),
+    ("GRASS", "Battle Grass (mat 69, VF 5)", "Attila / Rome II unshared per-triangle battle grass (28B GRASS, default_dry)"),
+]
+
+
+def _set_swatch_colour(btn: QtWidgets.QPushButton, r: float, g: float, b: float) -> None:
+    cr = max(0, min(255, round(float(r) * 255.0)))
+    cg = max(0, min(255, round(float(g) * 255.0)))
+    cb = max(0, min(255, round(float(b) * 255.0)))
+    btn.setStyleSheet(
+        f"background-color: rgb({cr}, {cg}, {cb}); border: 1px solid #555;"
+    )
 
 
 class TotalWarDockWidget(QtWidgets.QDockWidget):
@@ -618,6 +636,109 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         layout.addWidget(self.root_tree_col_group)
 
+        # Attila / Rome II Tech Collision, Fire VFX (_tech.cs2.parsed) & Tree Metadata
+        self.root_attila_tech_group = QtWidgets.QGroupBox(
+            "Attila / Rome II Vegetation (_tech.cs2.parsed & Billboard)", inner
+        )
+        _set_tip(self.root_attila_tech_group, metadata.FIELD_TOOLTIPS["write_tech_cs2"])
+        at_form = QtWidgets.QFormLayout(self.root_attila_tech_group)
+
+        self.root_tech_cs2_check = QtWidgets.QCheckBox(
+            "Enable companion _tech.cs2.parsed (collision + fire VFX)",
+            self.root_attila_tech_group,
+        )
+        self.root_tech_cs2_check.toggled.connect(self._on_root_edited)
+        _set_tip(self.root_tech_cs2_check, metadata.FIELD_TOOLTIPS["tech_cs2_enabled"])
+        at_form.addRow("", self.root_tech_cs2_check)
+
+        self.root_tech_vfx_label = QtWidgets.QLabel(
+            "0 emitter(s)", self.root_attila_tech_group
+        )
+        _add_row(
+            at_form,
+            "Fire VFX Emitters:",
+            self.root_tech_vfx_label,
+            metadata.FIELD_TOOLTIPS["tech_cs2_spawn_vfx"],
+        )
+
+        at_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_tech_spawn_vfx = QtWidgets.QPushButton(
+            "Spawn / Edit Fire VFX", self.root_attila_tech_group
+        )
+        self.btn_tech_auto_vfx = QtWidgets.QPushButton(
+            "Auto-Gen 2 Emitters", self.root_attila_tech_group
+        )
+        self.btn_attila_gen_bb = QtWidgets.QPushButton(
+            "Generate Billboard (89)", self.root_attila_tech_group
+        )
+        _set_tip(self.btn_tech_spawn_vfx, metadata.FIELD_TOOLTIPS["tech_cs2_spawn_vfx"])
+        _set_tip(self.btn_tech_auto_vfx, metadata.FIELD_TOOLTIPS["tech_cs2_auto_vfx"])
+        _set_tip(self.btn_attila_gen_bb, metadata.FIELD_TOOLTIPS["attila_billboard_generate"])
+        self.btn_tech_spawn_vfx.clicked.connect(self.action_spawn_tech_vfx_helpers)
+        self.btn_tech_auto_vfx.clicked.connect(self.action_auto_generate_tech_vfx)
+        self.btn_attila_gen_bb.clicked.connect(self.action_generate_attila_billboard)
+        at_btn_row.addWidget(self.btn_tech_spawn_vfx)
+        at_btn_row.addWidget(self.btn_tech_auto_vfx)
+        at_btn_row.addWidget(self.btn_attila_gen_bb)
+        at_form.addRow("", at_btn_row)
+
+        tmeta_c_row = QtWidgets.QHBoxLayout()
+        self.root_tmeta_cx = QtWidgets.QDoubleSpinBox(self.root_attila_tech_group)
+        self.root_tmeta_cy = QtWidgets.QDoubleSpinBox(self.root_attila_tech_group)
+        self.root_tmeta_cz = QtWidgets.QDoubleSpinBox(self.root_attila_tech_group)
+        for sp in (self.root_tmeta_cx, self.root_tmeta_cy, self.root_tmeta_cz):
+            sp.setRange(-1000.0, 1000.0)
+            sp.setDecimals(3)
+            sp.setSingleStep(0.05)
+            sp.valueChanged.connect(self._on_root_edited)
+            _set_tip(sp, metadata.FIELD_TOOLTIPS["tree_meta_coll_center"])
+            tmeta_c_row.addWidget(sp, 1)
+        _add_row(
+            at_form,
+            "Meta Coll XYZ (m):",
+            tmeta_c_row,
+            metadata.FIELD_TOOLTIPS["tree_meta_coll_center"],
+        )
+
+        tmeta_dim_row = QtWidgets.QHBoxLayout()
+        self.root_tmeta_height = QtWidgets.QDoubleSpinBox(self.root_attila_tech_group)
+        self.root_tmeta_height.setRange(0.0, 500.0)
+        self.root_tmeta_height.setDecimals(3)
+        self.root_tmeta_height.setSingleStep(0.25)
+        self.root_tmeta_height.setPrefix("H: ")
+        self.root_tmeta_height.valueChanged.connect(self._on_root_edited)
+        _set_tip(self.root_tmeta_height, metadata.FIELD_TOOLTIPS["tree_meta_coll_height"])
+
+        self.root_tmeta_radius = QtWidgets.QDoubleSpinBox(self.root_attila_tech_group)
+        self.root_tmeta_radius.setRange(0.0, 100.0)
+        self.root_tmeta_radius.setDecimals(3)
+        self.root_tmeta_radius.setSingleStep(0.05)
+        self.root_tmeta_radius.setPrefix("R: ")
+        self.root_tmeta_radius.valueChanged.connect(self._on_root_edited)
+        _set_tip(self.root_tmeta_radius, metadata.FIELD_TOOLTIPS["tree_meta_coll_radius"])
+
+        self.root_tmeta_burnable = QtWidgets.QCheckBox("Burnable", self.root_attila_tech_group)
+        self.root_tmeta_burnable.setChecked(True)
+        self.root_tmeta_burnable.toggled.connect(self._on_root_edited)
+        _set_tip(self.root_tmeta_burnable, metadata.FIELD_TOOLTIPS["tree_meta_burnable"])
+
+        self.btn_tmeta_copy = QtWidgets.QPushButton("Copy Row", self.root_attila_tech_group)
+        self.btn_tmeta_copy.clicked.connect(self.action_copy_tree_metadata_row)
+        _set_tip(self.btn_tmeta_copy, metadata.FIELD_TOOLTIPS["tree_meta_copy_row"])
+
+        tmeta_dim_row.addWidget(self.root_tmeta_height, 1)
+        tmeta_dim_row.addWidget(self.root_tmeta_radius, 1)
+        tmeta_dim_row.addWidget(self.root_tmeta_burnable)
+        tmeta_dim_row.addWidget(self.btn_tmeta_copy)
+        _add_row(
+            at_form,
+            "tree_metadata.txt:",
+            tmeta_dim_row,
+            metadata.FIELD_TOOLTIPS["tree_meta_copy_row"],
+        )
+
+        layout.addWidget(self.root_attila_tech_group)
+
         # LOD table section
         self.lod_section_group = QtWidgets.QGroupBox("LODs under Active Root", inner)
         _set_tip(
@@ -794,6 +915,98 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             metadata.FIELD_TOOLTIPS["s2_bone1_pivot"],
         )
         layout.addWidget(self.mesh_s2_pivot_group)
+
+        # Attila / Rome II Vegetation (presets, 3 tint palette colours, Bone 1 offset)
+        self.mesh_attila_veg_group = QtWidgets.QGroupBox(
+            "Attila / Rome II Vegetation", inner
+        )
+        _set_tip(self.mesh_attila_veg_group, metadata.FIELD_TOOLTIPS["attila_veg_preset"])
+        av_form = QtWidgets.QFormLayout(self.mesh_attila_veg_group)
+
+        preset_row = QtWidgets.QHBoxLayout()
+        self.mesh_attila_preset_combo = QtWidgets.QComboBox(self.mesh_attila_veg_group)
+        _populate_combo(self.mesh_attila_preset_combo, _ATTILA_PRESET_ITEMS)
+        self.btn_attila_apply_preset = QtWidgets.QPushButton(
+            "Apply Preset", self.mesh_attila_veg_group
+        )
+        self.btn_attila_apply_preset.clicked.connect(self.action_apply_attila_preset)
+        _set_tip(self.mesh_attila_preset_combo, metadata.FIELD_TOOLTIPS["attila_veg_preset"])
+        _set_tip(self.btn_attila_apply_preset, metadata.FIELD_TOOLTIPS["attila_veg_preset"])
+        preset_row.addWidget(self.mesh_attila_preset_combo, 1)
+        preset_row.addWidget(self.btn_attila_apply_preset)
+        _add_row(
+            av_form,
+            "Quick Preset:",
+            preset_row,
+            metadata.FIELD_TOOLTIPS["attila_veg_preset"],
+        )
+
+        self.mesh_attila_tint_container = QtWidgets.QWidget(self.mesh_attila_veg_group)
+        tint_form = QtWidgets.QFormLayout(self.mesh_attila_tint_container)
+        tint_form.setContentsMargins(0, 0, 0, 0)
+        self.mesh_attila_tint_buttons: list[QtWidgets.QPushButton] = []
+        self.mesh_attila_tint_spins: list[
+            tuple[QtWidgets.QDoubleSpinBox, QtWidgets.QDoubleSpinBox, QtWidgets.QDoubleSpinBox]
+        ] = []
+        for tidx in range(3):
+            t_row = QtWidgets.QHBoxLayout()
+            swatch = QtWidgets.QPushButton("", self.mesh_attila_tint_container)
+            swatch.setFixedSize(26, 22)
+            _set_swatch_colour(swatch, 1.0, 1.0, 1.0)
+            _set_tip(swatch, metadata.FIELD_TOOLTIPS["attila_tint_colours"])
+            swatch.clicked.connect(lambda _checked=False, idx=tidx: self._pick_attila_tint(idx))
+            t_row.addWidget(swatch)
+            spins: list[QtWidgets.QDoubleSpinBox] = []
+            for chan_lbl in ("R", "G", "B"):
+                sp = QtWidgets.QDoubleSpinBox(self.mesh_attila_tint_container)
+                sp.setRange(0.0, 2.0)
+                sp.setDecimals(3)
+                sp.setSingleStep(0.05)
+                sp.setValue(1.0)
+                sp.setPrefix(f"{chan_lbl}: ")
+                sp.valueChanged.connect(self._on_mesh_edited)
+                _set_tip(sp, metadata.FIELD_TOOLTIPS["attila_tint_colours"])
+                t_row.addWidget(sp, 1)
+                spins.append(sp)
+            self.mesh_attila_tint_buttons.append(swatch)
+            self.mesh_attila_tint_spins.append((spins[0], spins[1], spins[2]))
+            _add_row(
+                tint_form,
+                f"Tint {tidx + 1} (vec4 #{tidx + 1}):",
+                t_row,
+                metadata.FIELD_TOOLTIPS["attila_tint_colours"],
+            )
+        self.btn_attila_reset_tints = QtWidgets.QPushButton(
+            "Reset Tints to White", self.mesh_attila_tint_container
+        )
+        self.btn_attila_reset_tints.clicked.connect(self._on_reset_attila_tints)
+        _set_tip(self.btn_attila_reset_tints, metadata.FIELD_TOOLTIPS["attila_tint_colours"])
+        tint_form.addRow("", self.btn_attila_reset_tints)
+        av_form.addRow(self.mesh_attila_tint_container)
+
+        self.mesh_attila_b1_container = QtWidgets.QWidget(self.mesh_attila_veg_group)
+        b1_form = QtWidgets.QFormLayout(self.mesh_attila_b1_container)
+        b1_form.setContentsMargins(0, 0, 0, 0)
+        b1_row = QtWidgets.QHBoxLayout()
+        self.mesh_attila_b1_tx = QtWidgets.QDoubleSpinBox(self.mesh_attila_b1_container)
+        self.mesh_attila_b1_ty = QtWidgets.QDoubleSpinBox(self.mesh_attila_b1_container)
+        self.mesh_attila_b1_tz = QtWidgets.QDoubleSpinBox(self.mesh_attila_b1_container)
+        for sp in (self.mesh_attila_b1_tx, self.mesh_attila_b1_ty, self.mesh_attila_b1_tz):
+            sp.setRange(-1000.0, 1000.0)
+            sp.setDecimals(4)
+            sp.setSingleStep(0.05)
+            sp.valueChanged.connect(self._on_mesh_edited)
+            _set_tip(sp, metadata.FIELD_TOOLTIPS["attila_bone1_offset"])
+            b1_row.addWidget(sp, 1)
+        _add_row(
+            b1_form,
+            "Bone 1 Offset XYZ (m):",
+            b1_row,
+            metadata.FIELD_TOOLTIPS["attila_bone1_offset"],
+        )
+        av_form.addRow(self.mesh_attila_b1_container)
+
+        layout.addWidget(self.mesh_attila_veg_group)
 
         # Texture slots section
         self.mesh_tex_group = QtWidgets.QGroupBox("Texture Slots", inner)
@@ -1162,6 +1375,23 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             ):
                 sp.setEnabled(False)
             self.root_tree_col_bbox_label.setText("(auto AABB on export)")
+            self.root_attila_tech_group.setVisible(False)
+            self.root_tech_cs2_check.setEnabled(False)
+            self.root_tech_cs2_check.setChecked(False)
+            self.root_tech_vfx_label.setText("0 emitter(s)")
+            for w in (
+                self.btn_tech_spawn_vfx,
+                self.btn_tech_auto_vfx,
+                self.btn_attila_gen_bb,
+                self.root_tmeta_cx,
+                self.root_tmeta_cy,
+                self.root_tmeta_cz,
+                self.root_tmeta_height,
+                self.root_tmeta_radius,
+                self.root_tmeta_burnable,
+                self.btn_tmeta_copy,
+            ):
+                w.setEnabled(False)
             self._set_row_visible(self._root_form_rows, "has_attachment", False)
             return
 
@@ -1219,6 +1449,42 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             )
         else:
             self.root_tree_col_bbox_label.setText("(auto AABB on export)")
+
+        show_at = "attila_tech_cs2" in caps
+        self.root_attila_tech_group.setVisible(show_at)
+        self.root_tech_cs2_check.setEnabled(enabled and show_at)
+        at_on = bool(rs.has_tech_cs2)
+        self.root_tech_cs2_check.setChecked(at_on)
+        live_vfx = import_rmv2.read_tech_cs2_vfx_helpers(backend, root, 1.0)
+        if live_vfx:
+            self.root_tech_vfx_label.setText(f"{len(live_vfx)} live helper(s)")
+        else:
+            self.root_tech_vfx_label.setText(
+                f"{len(rs.tech_cs2_vfx_emitters)} emitter(s) stored"
+            )
+        for btn in (
+            self.btn_tech_spawn_vfx,
+            self.btn_tech_auto_vfx,
+            self.btn_attila_gen_bb,
+            self.btn_tmeta_copy,
+        ):
+            btn.setEnabled(enabled and show_at)
+        tmc = list(rs.tree_meta_coll_center) + [0.0, 0.0, 0.0]
+        self.root_tmeta_cx.setValue(float(tmc[0]))
+        self.root_tmeta_cy.setValue(float(tmc[1]))
+        self.root_tmeta_cz.setValue(float(tmc[2]))
+        self.root_tmeta_height.setValue(float(rs.tree_meta_coll_height))
+        self.root_tmeta_radius.setValue(float(rs.tree_meta_coll_radius))
+        self.root_tmeta_burnable.setChecked(bool(rs.tree_meta_burnable))
+        for w in (
+            self.root_tmeta_cx,
+            self.root_tmeta_cy,
+            self.root_tmeta_cz,
+            self.root_tmeta_height,
+            self.root_tmeta_radius,
+            self.root_tmeta_burnable,
+        ):
+            w.setEnabled(enabled and show_at)
 
         for i, ed in enumerate(self.root_mat_name_edits):
             ed.setText(rs.material_names[i] if i < len(rs.material_names) else "")
@@ -1307,6 +1573,12 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.mesh_s2_m1_tx,
             self.mesh_s2_m1_ty,
             self.mesh_s2_m1_tz,
+            self.mesh_attila_preset_combo,
+            self.btn_attila_apply_preset,
+            self.btn_attila_reset_tints,
+            self.mesh_attila_b1_tx,
+            self.mesh_attila_b1_ty,
+            self.mesh_attila_b1_tz,
             self.tex_table,
             self.btn_tex_add,
             self.btn_tex_remove,
@@ -1316,6 +1588,12 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.mesh_params_table,
         ):
             w.setEnabled(enabled)
+        for btn in self.mesh_attila_tint_buttons:
+            btn.setEnabled(enabled)
+        for r_sp, g_sp, b_sp in self.mesh_attila_tint_spins:
+            r_sp.setEnabled(enabled)
+            g_sp.setEnabled(enabled)
+            b_sp.setEnabled(enabled)
 
         self.tex_table.setRowCount(0)
         self.mesh_params_table.setRowCount(0)
@@ -1323,7 +1601,10 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.mesh_node_label.setText("(no mesh selected)")
             self.mesh_model_name_edit.setText("")
             self.mesh_s2_pivot_group.setVisible(False)
+            self.mesh_attila_veg_group.setVisible(False)
             for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
+                sp.setValue(0.0)
+            for sp in (self.mesh_attila_b1_tx, self.mesh_attila_b1_ty, self.mesh_attila_b1_tz):
                 sp.setValue(0.0)
             for ed in self.mesh_mat_name_edits:
                 ed.setText("")
@@ -1371,6 +1652,32 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.mesh_s2_m1_tz.setValue(tz)
         for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
             sp.setEnabled(enabled and show_s2_pivot)
+
+        show_attila_veg = container == "RMV2" and version in (5, 6)
+        self.mesh_attila_veg_group.setVisible(show_attila_veg)
+        show_tints = show_attila_veg and metadata.is_attila_tint_settings(ms)
+        show_b1 = show_attila_veg and metadata.is_attila_veg_tree_settings(ms)
+        self.mesh_attila_tint_container.setVisible(show_tints)
+        self.mesh_attila_b1_container.setVisible(show_b1)
+        tints = metadata.get_attila_tint_colours(ms)
+        for tidx in range(3):
+            rgba = tints[tidx]
+            r_sp, g_sp, b_sp = self.mesh_attila_tint_spins[tidx]
+            r_sp.setValue(float(rgba[0]))
+            g_sp.setValue(float(rgba[1]))
+            b_sp.setValue(float(rgba[2]))
+            _set_swatch_colour(self.mesh_attila_tint_buttons[tidx], rgba[0], rgba[1], rgba[2])
+            self.mesh_attila_tint_buttons[tidx].setEnabled(enabled and show_tints)
+            r_sp.setEnabled(enabled and show_tints)
+            g_sp.setEnabled(enabled and show_tints)
+            b_sp.setEnabled(enabled and show_tints)
+        self.btn_attila_reset_tints.setEnabled(enabled and show_tints)
+        b1_off = metadata.get_attila_bone1_offset(ms)
+        self.mesh_attila_b1_tx.setValue(float(b1_off[0]))
+        self.mesh_attila_b1_ty.setValue(float(b1_off[1]))
+        self.mesh_attila_b1_tz.setValue(float(b1_off[2]))
+        for sp in (self.mesh_attila_b1_tx, self.mesh_attila_b1_ty, self.mesh_attila_b1_tz):
+            sp.setEnabled(enabled and show_b1)
 
         for i, ed in enumerate(self.mesh_mat_name_edits):
             ed.setText(ms.material_names[i] if i < len(ms.material_names) else "")
@@ -1508,6 +1815,16 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                 float(self.root_tree_col_cz.value()),
             ]
             rs.tree_collision_radius = float(self.root_tree_col_radius.value())
+        if "attila_tech_cs2" in caps and not self.root_attila_tech_group.isHidden():
+            rs.has_tech_cs2 = bool(self.root_tech_cs2_check.isChecked())
+            rs.tree_meta_coll_center = [
+                float(self.root_tmeta_cx.value()),
+                float(self.root_tmeta_cy.value()),
+                float(self.root_tmeta_cz.value()),
+            ]
+            rs.tree_meta_coll_height = float(self.root_tmeta_height.value())
+            rs.tree_meta_coll_radius = float(self.root_tmeta_radius.value())
+            rs.tree_meta_burnable = bool(self.root_tmeta_burnable.isChecked())
         metadata.write_root_settings(self.backend, self._current_root, rs)
         self.refresh_from_selection()
 
@@ -1668,6 +1985,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         caps = capabilities.object_caps(container, version, is_attachment=is_att)
 
         was_s2_pivot = not self.mesh_s2_pivot_group.isHidden()
+        was_attila_tints = not self.mesh_attila_tint_container.isHidden()
+        was_attila_b1 = not self.mesh_attila_b1_container.isHidden()
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
         if "model_name" in caps:
             ms.model_name = self.mesh_model_name_edit.text().strip()
@@ -1711,20 +2030,275 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                 self.mesh_s2_m1_tz.value(),
             )
 
+        show_attila_veg = container == "RMV2" and version in (5, 6)
+        show_attila_tints = show_attila_veg and metadata.is_attila_tint_settings(ms)
+        show_attila_b1 = show_attila_veg and metadata.is_attila_veg_tree_settings(ms)
+        if was_attila_tints and show_attila_tints:
+            new_tints: list[list[float]] = []
+            for tidx in range(3):
+                r_sp, g_sp, b_sp = self.mesh_attila_tint_spins[tidx]
+                r, g, b = float(r_sp.value()), float(g_sp.value()), float(b_sp.value())
+                new_tints.append([r, g, b, 1.0])
+                _set_swatch_colour(self.mesh_attila_tint_buttons[tidx], r, g, b)
+            metadata.set_attila_tint_colours(ms, new_tints)
+        if was_attila_b1 and show_attila_b1:
+            metadata.set_attila_bone1_offset(
+                ms,
+                [
+                    float(self.mesh_attila_b1_tx.value()),
+                    float(self.mesh_attila_b1_ty.value()),
+                    float(self.mesh_attila_b1_tz.value()),
+                ],
+            )
+
         metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
 
-        if show_s2_pivot != was_s2_pivot:
-            self.mesh_s2_pivot_group.setVisible(show_s2_pivot)
-            tx, ty, tz = _read_s2_m1_translation(ms)
+        if (
+            show_s2_pivot != was_s2_pivot
+            or show_attila_tints != was_attila_tints
+            or show_attila_b1 != was_attila_b1
+        ):
             self._syncing = True
             try:
-                self.mesh_s2_m1_tx.setValue(tx)
-                self.mesh_s2_m1_ty.setValue(ty)
-                self.mesh_s2_m1_tz.setValue(tz)
-                for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
-                    sp.setEnabled(show_s2_pivot)
+                if show_s2_pivot != was_s2_pivot:
+                    self.mesh_s2_pivot_group.setVisible(show_s2_pivot)
+                    tx, ty, tz = _read_s2_m1_translation(ms)
+                    self.mesh_s2_m1_tx.setValue(tx)
+                    self.mesh_s2_m1_ty.setValue(ty)
+                    self.mesh_s2_m1_tz.setValue(tz)
+                    for sp in (self.mesh_s2_m1_tx, self.mesh_s2_m1_ty, self.mesh_s2_m1_tz):
+                        sp.setEnabled(show_s2_pivot)
+                if show_attila_tints != was_attila_tints:
+                    self.mesh_attila_tint_container.setVisible(show_attila_tints)
+                    tints = metadata.get_attila_tint_colours(ms)
+                    for tidx in range(3):
+                        rgba = tints[tidx]
+                        r_sp, g_sp, b_sp = self.mesh_attila_tint_spins[tidx]
+                        r_sp.setValue(float(rgba[0]))
+                        g_sp.setValue(float(rgba[1]))
+                        b_sp.setValue(float(rgba[2]))
+                        _set_swatch_colour(
+                            self.mesh_attila_tint_buttons[tidx], rgba[0], rgba[1], rgba[2]
+                        )
+                        self.mesh_attila_tint_buttons[tidx].setEnabled(show_attila_tints)
+                        r_sp.setEnabled(show_attila_tints)
+                        g_sp.setEnabled(show_attila_tints)
+                        b_sp.setEnabled(show_attila_tints)
+                    self.btn_attila_reset_tints.setEnabled(show_attila_tints)
+                if show_attila_b1 != was_attila_b1:
+                    self.mesh_attila_b1_container.setVisible(show_attila_b1)
+                    b1_off = metadata.get_attila_bone1_offset(ms)
+                    self.mesh_attila_b1_tx.setValue(float(b1_off[0]))
+                    self.mesh_attila_b1_ty.setValue(float(b1_off[1]))
+                    self.mesh_attila_b1_tz.setValue(float(b1_off[2]))
+                    for sp in (
+                        self.mesh_attila_b1_tx,
+                        self.mesh_attila_b1_ty,
+                        self.mesh_attila_b1_tz,
+                    ):
+                        sp.setEnabled(show_attila_b1)
             finally:
                 self._syncing = False
+
+    def _pick_attila_tint(self, idx: int) -> None:
+        if self._current_mesh is None or not (0 <= idx < 3):
+            return
+        r_sp, g_sp, b_sp = self.mesh_attila_tint_spins[idx]
+        initial = QtGui.QColor.fromRgbF(
+            max(0.0, min(1.0, float(r_sp.value()))),
+            max(0.0, min(1.0, float(g_sp.value()))),
+            max(0.0, min(1.0, float(b_sp.value()))),
+        )
+        chosen = QtWidgets.QColorDialog.getColor(
+            initial, self, f"Pick Attila Tint Colour {idx + 1}"
+        )
+        if not chosen.isValid():
+            return
+        self._syncing = True
+        try:
+            r_sp.setValue(float(chosen.redF()))
+            g_sp.setValue(float(chosen.greenF()))
+            b_sp.setValue(float(chosen.blueF()))
+        finally:
+            self._syncing = False
+        self._on_mesh_edited()
+
+    def _on_reset_attila_tints(self) -> None:
+        if self._current_mesh is None:
+            return
+        ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+        metadata.set_attila_tint_colours(ms, metadata.DEFAULT_ATTILA_TINTS)
+        metadata.write_mesh_settings(self.backend, self._current_mesh, ms)
+        self.refresh_from_selection()
+        self._append_log(
+            f"Reset Attila tint colours to white on '{self.backend.get_node_name(self._current_mesh)}'."
+        )
+
+    def action_apply_attila_preset(self) -> None:
+        """Apply the chosen Attila / Rome II vegetation preset to the selected mesh(es)."""
+        if self._current_mesh is None:
+            return
+        preset = str(
+            self.mesh_attila_preset_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
+            or "TREE"
+        )
+        selected_meshes = [
+            n for n in self.backend.get_selection() if self.backend.is_mesh_node(n)
+        ]
+        if not selected_meshes:
+            selected_meshes = [self._current_mesh]
+
+        for node in selected_meshes:
+            ms = metadata.read_mesh_settings(self.backend, node)
+            if preset == "TREE":
+                ms.material_id = "tree"
+                ms.material_id_raw = rf.MAT_TREE
+                ms.vertex_format = "VEGETATION"
+                ms.shader_name = "default_dry"
+                ms.alpha_mode = "OPAQUE"
+                metadata.set_attila_tint_colours(
+                    ms, metadata.get_attila_tint_colours(ms)
+                )
+            elif preset == "LEAF":
+                ms.material_id = "tree_leaf"
+                ms.material_id_raw = rf.MAT_TREE_LEAF
+                ms.vertex_format = "VEGETATION"
+                ms.shader_name = "default_dry"
+                ms.alpha_mode = "TRANSPARENT"
+                metadata.set_attila_tint_colours(
+                    ms, metadata.get_attila_tint_colours(ms)
+                )
+            elif preset == "BILLBOARD":
+                ms.material_id = "tree_billboard_material"
+                ms.material_id_raw = rf.MAT_TREE_BILLBOARD
+                ms.vertex_format = "POSITION_UV"
+                ms.shader_name = rf.DEFAULT_SHADER_NAME
+                ms.alpha_mode = "NONE"
+            elif preset == "GRASS":
+                ms.material_id = "grass"
+                ms.material_id_raw = rf.MAT_GRASS
+                ms.vertex_format = "GRASS"
+                ms.shader_name = "default_dry"
+                ms.alpha_mode = "TRANSPARENT"
+            ms.textures_initialized = False
+            metadata.ensure_default_textures(ms, container="RMV2")
+            metadata.write_mesh_settings(self.backend, node, ms)
+
+        if self._current_root is not None and preset in ("TREE", "LEAF"):
+            rs = metadata.read_root_settings(self.backend, self._current_root)
+            if rs is not None and rs.version == 6 and not rs.skeleton_name:
+                rs.skeleton_name = "tree"
+                metadata.write_root_settings(self.backend, self._current_root, rs)
+
+        self.refresh_from_selection()
+        self._append_log(
+            f"Applied Attila '{preset}' preset to {len(selected_meshes)} mesh(es)."
+        )
+
+    def action_spawn_tech_vfx_helpers(self) -> None:
+        """Spawn (or select existing) 3ds Max Point helpers for Attila `_tech.cs2.parsed` fire VFX."""
+        if self._current_root is None:
+            return
+        rs = metadata.read_root_settings(self.backend, self._current_root)
+        if rs is None:
+            return
+        scale = math3d.resolve_import_scale(
+            self.backend,
+            self.get_default_scale(),
+            self.get_auto_unit_scale(),
+        )
+        if not rs.tech_cs2_vfx_emitters:
+            try:
+                export_rmv2.auto_generate_tech_cs2_vfx(
+                    self.backend,
+                    self._current_root,
+                    auto_unit_scale=self.get_auto_unit_scale(),
+                    global_scale=self.get_default_scale(),
+                    spawn_helpers=True,
+                )
+            except export_rmv2.ExportError as exc:
+                self._report_error("Spawn Fire VFX Failed", exc)
+                return
+        helpers = import_rmv2.spawn_tech_cs2_vfx_helpers(
+            self.backend, self._current_root, scale=scale, replace=False
+        )
+        if helpers:
+            self.backend.set_selection(helpers)
+        self.refresh_from_selection()
+        self._append_log(
+            f"Fire VFX helpers ready ({len(helpers)} emitter(s) under TechVFX)."
+        )
+
+    def action_auto_generate_tech_vfx(self) -> None:
+        """Auto-generate 2 default fire VFX emitters from the 3D bounding box under the active root."""
+        if self._current_root is None:
+            return
+        try:
+            emitters = export_rmv2.auto_generate_tech_cs2_vfx(
+                self.backend,
+                self._current_root,
+                auto_unit_scale=self.get_auto_unit_scale(),
+                global_scale=self.get_default_scale(),
+                spawn_helpers=import_rmv2.find_tech_vfx_group(
+                    self.backend, self._current_root
+                )
+                is not None,
+            )
+            self.refresh_from_selection()
+            self._append_log(
+                f"Generated {len(emitters)} default fire VFX emitter(s) for _tech.cs2.parsed."
+            )
+        except (export_rmv2.ExportError, ValueError, RuntimeError) as exc:
+            self._report_error("Auto-Generate Fire VFX Failed", exc)
+
+    def action_generate_attila_billboard(self) -> None:
+        """Generate/update a vanilla-spec 4-vertex Attila distant billboard (`mat 89`) on the furthest LOD."""
+        if self._current_root is None:
+            return
+        try:
+            bb_node, info = export_rmv2.create_attila_billboard_node(
+                self.backend,
+                self._current_root,
+                auto_unit_scale=self.get_auto_unit_scale(),
+                global_scale=self.get_default_scale(),
+            )
+            self.backend.set_selection([bb_node])
+            self.refresh_from_selection()
+            self._append_log(
+                f"Generated Attila billboard '{self.backend.get_node_name(bb_node)}' "
+                f"(radius={info['radius']:.3f}m, height={info['height']:.3f}m, mat 89, declared VF 7)."
+            )
+        except (export_rmv2.ExportError, ValueError, RuntimeError) as exc:
+            self._report_error("Generate Attila Billboard Failed", exc)
+
+    def action_copy_tree_metadata_row(self) -> None:
+        """Format and copy the tab-separated `tree_metadata.txt` row for the active root."""
+        if self._current_root is None:
+            return
+        rs = metadata.read_root_settings(self.backend, self._current_root)
+        if rs is None:
+            return
+        root_name = self.backend.get_node_name(self._current_root)
+        cx, cy, cz = (list(rs.tree_meta_coll_center) + [0.0, 0.0, 0.0])[:3]
+        lod_dists: list[float] = []
+        for _lvl, lod_node in scene_layout.lod_children(
+            self.backend, self._current_root, include_empty=True
+        ):
+            ls = metadata.read_lod_settings(self.backend, lod_node)
+            if ls is not None:
+                lod_dists.append(float(ls.camera_distance))
+        row_text = cp.format_tree_metadata_row(
+            f"{root_name}.rigid_model_v2",
+            coll_center=(float(cx), float(cy), float(cz)),
+            coll_height=float(rs.tree_meta_coll_height),
+            coll_radius=float(rs.tree_meta_coll_radius),
+            lod_distances=lod_dists or (80.0, 160.0, 300.0, 3000.0),
+            burnable=bool(rs.tree_meta_burnable),
+        )
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(row_text)
+        self._append_log(f"Copied tree_metadata.txt row: {row_text}")
 
     def action_copy_mesh_settings(self) -> None:
         """Copy MeshSettings from the primary selected mesh to all other selected meshes."""
@@ -1835,8 +2409,12 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if self._current_mesh is None:
             return
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+        mat_id = (
+            metadata.resolved_attila_material_id(ms)
+            or metadata.resolved_shogun2_material_id(ms)
+        )
         preview_tex, preview_alpha = materials.preview_textures_and_alpha(
-            metadata.resolved_shogun2_material_id(ms),
+            mat_id,
             [(s.type_as_int(), s.path) for s in ms.textures],
             ms.alpha_mode,
         )
@@ -1959,10 +2537,11 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                     self.backend.set_selection(sel)
                 self.refresh_from_selection()
                 col_suffix = " (+ .collision)" if stats.get("collision") else ""
+                cs2_suffix = " (+ _tech.cs2.parsed)" if stats.get("tech_cs2") else ""
                 self._append_log(
                     f"Imported {stats['files']} RMV2 files: "
                     f"{stats['lods']} LODs, {stats['meshes']} meshes, "
-                    f"{stats['triangles']} tris{col_suffix}."
+                    f"{stats['triangles']} tris{col_suffix}{cs2_suffix}."
                 )
             else:
                 root, stats, warnings = import_rmv2.import_file(
@@ -1973,10 +2552,15 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                     self.backend.set_selection(sel)
                 self.refresh_from_selection()
                 col_suffix = " (+ .collision)" if stats.get("collision") else ""
+                cs2_suffix = (
+                    f" (+ _tech.cs2.parsed, {stats.get('tech_cs2_vfx', 0)} VFX)"
+                    if stats.get("tech_cs2")
+                    else ""
+                )
                 self._append_log(
                     f"Imported RMV2 '{os.path.basename(dlg.filepath())}': "
                     f"{stats['lods']} LODs, {stats['meshes']} meshes, "
-                    f"{stats['triangles']} tris{col_suffix}."
+                    f"{stats['triangles']} tris{col_suffix}{cs2_suffix}."
                 )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
@@ -1993,10 +2577,12 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             )
             col_bytes = int(stats.get("collision_bytes", 0) or 0)
             col_suffix = f" (+ {col_bytes} B .collision)" if col_bytes else ""
+            cs2_bytes = int(stats.get("tech_cs2_bytes", 0) or 0)
+            cs2_suffix = f" (+ {cs2_bytes} B _tech.cs2.parsed)" if cs2_bytes else ""
             self._append_log(
                 f"Exported RMV2 '{os.path.basename(dlg.filepath())}': "
                 f"{stats['lods']} LODs, {stats['meshes']} meshes, "
-                f"{stats['bytes']} bytes{col_suffix}."
+                f"{stats['bytes']} bytes{col_suffix}{cs2_suffix}."
             )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")

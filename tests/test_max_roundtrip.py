@@ -200,13 +200,10 @@ def test_rmv2_versions_and_vertex_formats(
     backend = MockMaxBackend()
     mesh = _make_grid_mesh(k=k)
     if vfmt == rf.VF_VEGETATION:
-        mesh.extras["pivot"] = np.tile(
-            np.array([0.1, 0.2, 0.3, 1.0], dtype=np.float32), (8, 1)
+        mesh.extras["weights_and_bone"] = np.tile(
+            np.array([0.75, 0.25, 1.0, 2.0], dtype=np.float32), (8, 1)
         )
-        mesh.extras["wind"] = np.tile(
-            np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], dtype=np.float32),
-            (8, 1),
-        )
+        mesh.vegetation_bone1_offset = (0.25, 0.5, 0.0)
     elif vfmt == rf.VF_TREE_BILLBOARD:
         mesh.extras["unknown"] = np.tile(
             np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), (8, 1)
@@ -262,8 +259,12 @@ def test_rmv2_versions_and_vertex_formats(
         assert np.allclose(om.mesh.bone_weights, mesh.bone_weights, atol=1e-2)
 
     if vfmt == rf.VF_VEGETATION:
-        assert np.allclose(om.mesh.extras["pivot"], mesh.extras["pivot"], atol=1e-3)
-        assert np.allclose(om.mesh.extras["wind"], mesh.extras["wind"], atol=1e-3)
+        assert np.allclose(
+            om.mesh.extras["weights_and_bone"],
+            mesh.extras["weights_and_bone"],
+            atol=1e-3,
+        )
+        assert np.allclose(om.mesh.vegetation_bone1_offset, (0.25, 0.5, 0.0), atol=1e-2)
     elif vfmt == rf.VF_TREE_BILLBOARD:
         assert np.allclose(om.mesh.extras["unknown"], mesh.extras["unknown"], atol=1e-3)
 

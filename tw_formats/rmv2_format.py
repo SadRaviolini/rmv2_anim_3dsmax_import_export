@@ -243,11 +243,26 @@ MAT_CUSTOM_TERRAIN = 49
 MAT_TERRAIN_TILES = 101
 MAT_WEIGHTED = 65
 MAT_DEFAULT = 68
+MAT_GRASS = 69
+MAT_TREE = 74
+MAT_TREE_LEAF = 75
+MAT_TREE_BILLBOARD = 89
+MAT_CAMPAIGN_TREES = 34
+MAT_CAMPAIGN_VEGETATION = 94
 MAT_WEIGHTED_CLOTH = 58
 MAT_CLOTH = 60
 MAT_COLLISION_SHAPE = 62
 MAT_ROPE = 93
 MAT_STATIC_POINT_LIGHT = 45
+
+ATTILA_VEG_TREE_MATERIAL_IDS = (MAT_TREE, MAT_TREE_LEAF)
+ATTILA_VEG_TINT_MATERIAL_IDS = (MAT_TREE, MAT_TREE_LEAF, MAT_TREE_BILLBOARD)
+ATTILA_VEG_MATERIAL_IDS = (
+    MAT_GRASS,
+    MAT_TREE,
+    MAT_TREE_LEAF,
+    MAT_TREE_BILLBOARD,
+)
 
 # TextureType
 TEXTURE_TYPE_NAMES = {
@@ -544,6 +559,36 @@ def _invert_mat3x4(mat: tuple) -> tuple[float, ...]:
     return tuple(float(v) for v in inv[:3, :4].ravel())
 
 
+def translate_mat3x4(offset) -> tuple:
+    """Build a pure-translation 3x4 affine matrix tuple from an XYZ offset."""
+    tx, ty, tz = float(offset[0]), float(offset[1]), float(offset[2])
+    return (1.0, 0.0, 0.0, tx,
+            0.0, 1.0, 0.0, ty,
+            0.0, 0.0, 1.0, tz)
+
+
+def _infer_veg_bone1_offset_from_raw(raw: np.ndarray
+                                     ) -> Optional[tuple[float, float, float]]:
+    """Infer constant Bone 1 translation delta = mean(pos0 - pos1) from blended
+    VF_VEGETATION vertices when both pos0 and pos1 are active.
+
+    Vanilla Attila RMV2 v6 vegetation files leave WeightedMaterial.matrices as
+    identity while baking pos1 in Bone 1 space (pos0 - pos1 == constant species
+    offset, e.g. (0.405, 0.124, 0) on acacia_a or (0, 0.438, 0) on birch/rowan/
+    stones). Returns None when no vertices carry both non-zero pos0 and pos1.
+    """
+    p0 = raw["pos"][:, :3].astype(np.float64)
+    p1 = raw["pos1"][:, :3].astype(np.float64)
+    nz = (np.abs(p0).sum(axis=1) > 1e-4) & (np.abs(p1).sum(axis=1) > 1e-4)
+    if not np.any(nz):
+        return None
+    diff = p0[nz] - p1[nz]
+    if len(diff) > 1 and float(np.std(diff, axis=0).max()) > 0.05:
+        return None
+    mean = diff.mean(axis=0)
+    return (float(mean[0]), float(mean[1]), float(mean[2]))
+
+
 # ---------------------------------------------------------------------------
 # Mesh data container
 # ---------------------------------------------------------------------------
@@ -562,13 +607,15 @@ class RmvMeshData:
     bone_weights: np.ndarray         # (n,k) float32
     indices: np.ndarray              # (m,) uint16, DirectX winding (CW front)
 
-    # Per-vertex channels that none of the fields above can hold: the
-    # rest position and wind weights on a vegetation vertex, the four
-    # halves after a tree billboard's uv.  Keyed by the name the layout
-    # gives them, each an (n, k) float32 array.  The Blender side stores
-    # these as point attributes, which is what lets those layouts be
-    # written and not just read.
+    # Per-vertex channels that none of the fields above can hold: dual-bone
+    # weights on a vegetation vertex, per-triangle grass card face normals,
+    # or the four halves after a tree billboard's uv.  Keyed by the name the
+    # layout gives them, each an (n, k) float32 array.
     extras: dict = field(default_factory=dict)
+
+    # Bone 1 translation offset (metres, game space) inferred or configured
+    # for VF_VEGETATION (Attila/Rome 2 mat 74/75) where pos1 = pos_model - offset.
+    vegetation_bone1_offset: tuple = (0.0, 0.0, 0.0)
 
     # Original vertex bytes, kept on load so an unmodified mesh re-saves
     # byte-identically (quantization is lossy, passthrough is not).  Set
@@ -652,19 +699,20 @@ def _vertex_dtype(vertex_format: int, version: int) -> np.dtype:
         fields = [("pos", "<f2", (4,)), ("normal", "<f2", (4,)),
                   ("uv", "<f2", (2,)), ("unknown", "<f2", (4,))]
     elif vertex_format == VF_GRASS:
+        # 28-byte Rome 2 / Attila battle grass (material_type=69, rigidgrass.hlsl):
+        # half4 pos (w=1.0), float2 UV, BGRA lighting normal (NORMAL0),
+        # BGRA card face normal (NORMAL1), and BGRA colour/wind alpha (COLOR0).
         fields = [("pos", "<f2", (4,)), ("uv", "<f4", (2,)),
-                  ("normal", "u1", (4,)), ("tangent", "u1", (4,)),
-                  ("binormal", "u1", (4,))]
+                  ("normal", "u1", (4,)), ("face_normal", "u1", (4,)),
+                  ("col", "u1", (4,))]
     elif vertex_format == VF_VEGETATION:
-        # "pivot" is where the vertex sits when the branch is at rest -
-        # zero on leaf cards, a small offset on trunks - and "wind" is
-        # eight halves that are constant per mesh except for two: they
-        # read as per-vertex sway weights.  Neither has a standard field
-        # to live in, so both ride in RmvMeshData.extras.
-        fields = [("pivot", "<f2", (4,)), ("pos", "<f2", (4,)),
+        # 60-byte Rome 2 / Attila tree & shrub vertex (mat 74 tree / 75 tree_leaf,
+        # rigidbranchcommon_v3.hlsl / rigidleafcommon_v3.hlsl): all float16,
+        # matching Shogun 2 Tree V3 (pos0, pos1, N, T, B, UV, weights_and_bone, col).
+        fields = [("pos", "<f2", (4,)), ("pos1", "<f2", (4,)),
                   ("normal", "<f2", (4,)), ("tangent", "<f2", (4,)),
                   ("binormal", "<f2", (4,)), ("uv", "<f2", (2,)),
-                  ("wind", "<f2", (8,))]
+                  ("weights_and_bone", "<f2", (4,)), ("col", "<f2", (4,))]
     elif vertex_format == VF_SWAY:
         # "u" and "v" are the W components of two half4s; see VF_SWAY.
         fields = [("pos", "<f2", (3,)), ("u", "<f2"),
@@ -834,17 +882,46 @@ def decode_vertices(buf: bytes, offset: int, count: int, stride: int,
     elif vertex_format == VF_GRASS:
         mesh.positions = _decode_position_half4(raw["pos"])
         mesh.uv0 = raw["uv"].astype(np.float32)
-        mesh.normals = _decode_byte_vec(raw["normal"])
-        mesh.tangents = _decode_byte_vec(raw["tangent"])
-        mesh.binormals = _decode_byte_vec(raw["binormal"])
+        # D3DCOLOR / VAF_BYTE_4 BGRA swizzle matching rigidgrass.hlsl:
+        # [Z, Y, X, W] for NORMAL0/NORMAL1 and [B, G, R, A] for COLOR0.
+        mesh.normals = (
+            raw["normal"][:, [2, 1, 0]].astype(np.float32) / 255.0 * 2.0 - 1.0
+        )
+        mesh.extras["face_normal"] = (
+            raw["face_normal"][:, [2, 1, 0]].astype(np.float32)
+            / 255.0 * 2.0 - 1.0
+        )
+        mesh.colours = raw["col"][:, [2, 1, 0, 3]].astype(np.float32) / 255.0
     elif vertex_format == VF_VEGETATION:
-        mesh.positions = _decode_position_half4(raw["pos"])
+        raw_p0 = raw["pos"][:, :3].astype(np.float32)
+        raw_p1 = raw["pos1"][:, :3].astype(np.float32)
+        wb = raw["weights_and_bone"].astype(np.float32)
+        if bone_matrices is not None and len(bone_matrices) == 2:
+            m0, m1 = bone_matrices
+            offset_xyz = (float(m1[3]), float(m1[7]), float(m1[11]))
+        else:
+            inferred = _infer_veg_bone1_offset_from_raw(raw)
+            if inferred is not None and any(abs(v) > 1e-5 for v in inferred):
+                m0, m1 = IDENTITY_3X4, translate_mat3x4(inferred)
+                offset_xyz = inferred
+            else:
+                m0, m1 = IDENTITY_3X4, IDENTITY_3X4
+                offset_xyz = (0.0, 0.0, 0.0)
+        w0 = wb[:, 0:1].astype(np.float64)
+        w1 = wb[:, 1:2].astype(np.float64)
+        wsum = np.abs(w0) + np.abs(w1)
+        pos_blended = _apply_mat3x4(m0, raw_p0) * w0 + _apply_mat3x4(m1, raw_p1) * w1
+        # Fallback for synthetic vertices with zeroed weights: prefer non-zero pos0 else pos1.
+        has_p0 = (np.abs(raw_p0).sum(axis=1, keepdims=True) > 1e-6)
+        fallback_pos = np.where(has_p0, _apply_mat3x4(m0, raw_p0), _apply_mat3x4(m1, raw_p1))
+        mesh.positions = np.where(wsum > 1e-6, pos_blended, fallback_pos).astype(np.float32)
         mesh.normals = raw["normal"][:, :3].astype(np.float32)
         mesh.tangents = raw["tangent"][:, :3].astype(np.float32)
         mesh.binormals = raw["binormal"][:, :3].astype(np.float32)
         mesh.uv0 = raw["uv"].astype(np.float32)
-        mesh.extras["pivot"] = raw["pivot"].astype(np.float32)
-        mesh.extras["wind"] = raw["wind"].astype(np.float32)
+        mesh.colours = raw["col"].astype(np.float32)
+        mesh.extras["weights_and_bone"] = wb
+        mesh.vegetation_bone1_offset = offset_xyz
     elif vertex_format == VF_SWAY:
         # No W scale on the position and no swap on the normal: both were
         # checked against the geometry, the normal by comparing it with
@@ -1020,7 +1097,8 @@ def _encode_vertices_shogun2(mesh: RmvMeshData, raw: np.ndarray,
 # and how wide each is.  The Blender side uses this to know what to look
 # for on a mesh; see mesh_build.read_extra_attributes.
 EXTRA_CHANNELS = {
-    VF_VEGETATION: {"pivot": 4, "wind": 8},
+    VF_VEGETATION: {"weights_and_bone": 4},
+    VF_GRASS: {"face_normal": 3},
     VF_TREE_BILLBOARD: {"unknown": 4},
     VF_S2_BOW_WAVE: {"pos2": 4, "unknown": 1},
     VF_S2_GRASS: {"face_normal": 3},
@@ -1037,7 +1115,7 @@ def extra_channels(vertex_format: int) -> dict:
 
 def _extra(mesh: RmvMeshData, name: str, width: int) -> np.ndarray:
     """A channel from mesh.extras, or zeros when the mesh never had one -
-    a vegetation mesh built in Blender from scratch, say."""
+    a vegetation mesh built from scratch, say."""
     values = mesh.extras.get(name)
     n = mesh.vertex_count
     if values is None:
@@ -1063,39 +1141,76 @@ def _half4_direction(values: np.ndarray, count: int) -> np.ndarray:
 
 def _encode_vertices_vegetation(mesh: RmvMeshData, raw: np.ndarray,
                                 vertex_format: int,
-                                high_precision: bool) -> bytes:
-    """The layouts Rome 2 added for vegetation, grass and water.
-
-    They were read-only until the two channels a vegetation vertex
-    carries beyond the usual ones - a rest position and eight wind
-    weights - had somewhere to live; see RmvMeshData.extras.
-    """
+                                high_precision: bool,
+                                *, bone_matrices: Optional[tuple] = None) -> bytes:
+    """The layouts Rome 2 / Attila use for vegetation, billboards, grass and terrain base."""
     n = mesh.vertex_count
     if vertex_format == VF_POSITION_HALF:
         raw["pos"][:, :3] = np.asarray(mesh.positions, np.float32)
         raw["pos"][:, 3] = _extra(mesh, "w", 1)[:, 0]
         return raw.tobytes()
-    raw["pos"] = encode_position_half4(mesh.positions, high_precision)
 
-    raw["uv"] = mesh.uv0.astype(
-        np.float32 if vertex_format == VF_GRASS else np.float16)
     if vertex_format == VF_GRASS:
-        # The one layout whose tangent frame is byte-encoded, and the one
-        # whose uvs are full float32.
-        raw["normal"] = _encode_byte_vec(mesh.normals)
-        raw["tangent"] = _encode_byte_vec(mesh.tangents)
-        raw["binormal"] = _encode_byte_vec(mesh.binormals)
+        raw["pos"] = encode_position_half4(mesh.positions, high_precision=False)
+        raw["uv"] = np.asarray(mesh.uv0, np.float32)
+        # D3DCOLOR / VAF_BYTE_4 BGRA swizzle matching rigidgrass.hlsl
+        raw["normal"] = _encode_byte_vec(
+            np.asarray(mesh.normals, np.float32)[:, ::-1]
+        )
+        face_nrm = mesh.extras.get("face_normal")
+        if face_nrm is None or np.asarray(face_nrm).shape != (n, 3):
+            if len(mesh.indices) >= 3:
+                face_nrm = _compute_triangle_face_normals(
+                    mesh.positions, mesh.indices
+                )
+            else:
+                face_nrm = np.asarray(mesh.normals, np.float32)
+        else:
+            face_nrm = np.asarray(face_nrm, np.float32)
+        raw["face_normal"] = _encode_byte_vec(face_nrm[:, ::-1])
+        col_rgba = np.clip(
+            np.round(np.asarray(mesh.colours, np.float32) * 255.0), 0, 255
+        ).astype(np.uint8)
+        raw["col"] = col_rgba[:, [2, 1, 0, 3]]  # RGBA -> BGRA
         return raw.tobytes()
 
-    raw["normal"] = _half4_direction(mesh.normals, n)
     if vertex_format == VF_TREE_BILLBOARD:
+        raw["pos"] = encode_position_half4(mesh.positions, high_precision)
+        raw["uv"] = mesh.uv0.astype(np.float16)
+        raw["normal"] = _half4_direction(mesh.normals, n)
         raw["unknown"] = _extra(mesh, "unknown", 4)
         return raw.tobytes()
 
+    # VF_VEGETATION (60B): dual-bone float16 layout matching rigidbranchcommon_v3
+    # and rigidleafcommon_v3 (pos0, pos1, normal, tangent, binormal, uv, weights_and_bone, col).
+    wb_raw = mesh.extras.get("weights_and_bone")
+    if wb_raw is not None and np.asarray(wb_raw).shape == (n, 4):
+        wb = np.asarray(wb_raw, np.float32)
+    else:
+        wb = np.tile(np.array([0.0, 1.0, 2.0, 0.0], np.float32), (n, 1))
+
+    if bone_matrices is not None and len(bone_matrices) == 2:
+        m0, m1 = bone_matrices
+    elif any(abs(v) > 1e-6 for v in mesh.vegetation_bone1_offset):
+        m0, m1 = IDENTITY_3X4, translate_mat3x4(mesh.vegetation_bone1_offset)
+    else:
+        m0, m1 = IDENTITY_3X4, IDENTITY_3X4
+
+    p0_local = _apply_mat3x4(_invert_mat3x4(m0), mesh.positions)
+    p1_local = _apply_mat3x4(_invert_mat3x4(m1), mesh.positions)
+    has_w0 = np.abs(wb[:, 0]) > 1e-6
+    has_w1 = np.abs(wb[:, 1]) > 1e-6
+    neither = ~(has_w0 | has_w1)
+    p0_out = np.where((has_w0 | neither)[:, None], p0_local, 0.0)
+    p1_out = np.where(has_w1[:, None], p1_local, 0.0)
+    raw["pos"] = encode_position_half4(p0_out, high_precision=False)
+    raw["pos1"] = encode_position_half4(p1_out, high_precision=False)
+    raw["normal"] = _half4_direction(mesh.normals, n)
     raw["tangent"] = _half4_direction(mesh.tangents, n)
     raw["binormal"] = _half4_direction(mesh.binormals, n)
-    raw["pivot"] = _extra(mesh, "pivot", 4)
-    raw["wind"] = _extra(mesh, "wind", 8)
+    raw["uv"] = np.asarray(mesh.uv0, np.float32).astype(np.float16)
+    raw["weights_and_bone"] = wb.astype(np.float16)
+    raw["col"] = np.asarray(mesh.colours, np.float32).astype(np.float16)
     return raw.tobytes()
 
 
@@ -1142,8 +1257,9 @@ def encode_vertices(mesh: RmvMeshData, vertex_format: int, version: int,
 
     if vertex_format in (VF_POSITION_HALF, VF_TREE_BILLBOARD, VF_GRASS,
                          VF_VEGETATION):
-        return _encode_vertices_vegetation(mesh, raw, vertex_format,
-                                           high_precision)
+        return _encode_vertices_vegetation(
+            mesh, raw, vertex_format, high_precision,
+            bone_matrices=bone_matrices)
 
     if vertex_format in (VF_CUSTOM_TERRAIN, VF_CUSTOM_TERRAIN2):
         # Float32 position and normal, both through the W-scale
@@ -1357,7 +1473,7 @@ class WeightedMaterial:
             pad = (bytes(pad) + b"\0" * 124)[:124]
         declared = self.declared_vertex_format
         if declared is None:
-            declared = declared_format_id(self.vertex_format)
+            declared = declared_format_id(self.vertex_format, self.material_id)
         header = _weighted_material_struct(version).pack(
             declared & 0xFFFF,
             _encode_name(self.model_name, 32, wide),
@@ -2470,8 +2586,11 @@ del _declared, _stride, _resolved
 # (WeightedMaterial.declared_vertex_format); one built in Blender has to
 # be told, or it would go out declaring an id no game has ever written.
 # Derived from _FORMAT_BY_DECLARED_STRIDE so the two cannot drift apart.
-def declared_format_id(vertex_format: int) -> int:
+def declared_format_id(vertex_format: int,
+                       material_id: Optional[int] = None) -> int:
     """The vertex-format number to write into a material for this layout."""
+    if vertex_format == VF_POSITION_UV and material_id == MAT_TREE_BILLBOARD:
+        return VF_ROME2_TREE
     return _DECLARED_FORMAT_ID.get(vertex_format, vertex_format)
 
 
@@ -2546,8 +2665,14 @@ def _load_model(buf: bytes, offset: int, version: int) -> tuple[RmvModel, int]:
             # and writing our own id back would corrupt the material.
             material.declared_vertex_format = fmt
             fmt = resolved
+        veg_mats = None
+        if (fmt == VF_VEGETATION
+                and isinstance(material, WeightedMaterial)
+                and (material.matrices[0] != IDENTITY_3X4
+                     or material.matrices[1] != IDENTITY_3X4)):
+            veg_mats = (material.matrices[0], material.matrices[1])
         mesh = decode_vertices(buf, offset + vertex_offset, vertex_count,
-                               stride, fmt, version)
+                               stride, fmt, version, bone_matrices=veg_mats)
         material.vertex_format = fmt
     else:
         mesh = RmvMeshData.empty(0, _weight_count(material.vertex_format))
@@ -2794,6 +2919,52 @@ def load(data: bytes) -> RmvFile:
             lod.declared_sizes = declared
         rmv.lods.append(lod)
 
+    # Propagate inferred Bone 1 translation offset (pos0 - pos1) from blended
+    # VF_VEGETATION trunk/branch submeshes to sibling pure-w1 leaf submeshes
+    # (whose pos0 is zeroed so the offset cannot be inferred from leaves alone).
+    file_veg_offset: Optional[tuple[float, float, float]] = None
+    for lod in rmv.lods:
+        for model in lod.models:
+            if (model.material.vertex_format == VF_VEGETATION
+                    and any(abs(v) > 1e-5 for v in model.mesh.vegetation_bone1_offset)):
+                file_veg_offset = model.mesh.vegetation_bone1_offset
+                break
+        if file_veg_offset is not None:
+            break
+    if file_veg_offset is not None:
+        dt_veg = _vertex_dtype(VF_VEGETATION, version)
+        for lod in rmv.lods:
+            lod_offset = file_veg_offset
+            for model in lod.models:
+                if (model.material.vertex_format == VF_VEGETATION
+                        and any(abs(v) > 1e-5 for v in model.mesh.vegetation_bone1_offset)):
+                    lod_offset = model.mesh.vegetation_bone1_offset
+                    break
+            mats_for_lod = (IDENTITY_3X4, translate_mat3x4(lod_offset))
+            for model in lod.models:
+                if (model.material.vertex_format != VF_VEGETATION
+                        or model.mesh.vertex_count == 0
+                        or model.mesh.raw_block is None
+                        or any(abs(v) > 1e-5 for v in model.mesh.vegetation_bone1_offset)):
+                    continue
+                mat = model.material
+                if (isinstance(mat, WeightedMaterial)
+                        and (mat.matrices[0] != IDENTITY_3X4
+                             or mat.matrices[1] != IDENTITY_3X4)):
+                    continue
+                raw_arr = np.frombuffer(model.mesh.raw_block, dtype=dt_veg)
+                if _infer_veg_bone1_offset_from_raw(raw_arr) is not None:
+                    # Mesh itself has blended vertices with zero offset; respect it.
+                    continue
+                saved_indices = model.mesh.indices
+                redecoded = decode_vertices(
+                    model.mesh.raw_block, 0, model.mesh.vertex_count,
+                    dt_veg.itemsize, VF_VEGETATION, version,
+                    bone_matrices=mats_for_lod,
+                )
+                redecoded.indices = saved_indices
+                model.mesh = redecoded
+
     return rmv
 
 
@@ -2915,8 +3086,18 @@ def save(rmv: RmvFile, high_precision: bool = True,
         for model in lod.models:
             mat = model.material
             fmt = mat.vertex_format
+            veg_mats = None
+            if fmt == VF_VEGETATION:
+                if (isinstance(mat, WeightedMaterial)
+                        and (mat.matrices[0] != IDENTITY_3X4
+                             or mat.matrices[1] != IDENTITY_3X4)):
+                    veg_mats = (mat.matrices[0], mat.matrices[1])
+                elif any(abs(v) > 1e-6 for v in model.mesh.vegetation_bone1_offset):
+                    veg_mats = (IDENTITY_3X4,
+                                translate_mat3x4(model.mesh.vegetation_bone1_offset))
             vertex_blob = encode_vertices(model.mesh, fmt, version,
-                                          high_precision)
+                                          high_precision,
+                                          bone_matrices=veg_mats)
             index_blob = model.mesh.indices.astype("<u2").tobytes()
             material_blob = mat.write(version)
             lod_entries.append(

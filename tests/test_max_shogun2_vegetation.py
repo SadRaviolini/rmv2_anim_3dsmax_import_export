@@ -709,6 +709,7 @@ def test_ui_s2_vegetation_dialogs_dock_controls_and_tooltips(qtbot, tmp_path: Pa
         "create_helpers": True,
         "combine_lod_subobjects": False,
         "create_attach_empties": False,
+        "import_tech_cs2_vfx": False,
         "create_smoothing_groups": True,
         "import_explicit_normals": True,
         "import_as_editable_poly": False,

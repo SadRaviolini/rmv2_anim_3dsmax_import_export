@@ -35,6 +35,25 @@ _NORMAL_STEM_SUFFIXES = (
 )
 
 
+_ATTILA_PLACEHOLDER_STEMS = frozenset(
+    {
+        "test_gray",
+        "test_grey",
+        "test_gloss",
+        "test_gloss_map",
+        "test_black",
+        "test_material_map",
+        "flatnormal",
+        "flat_normal",
+    }
+)
+
+
+def _is_attila_placeholder_texture(pack_path: str) -> bool:
+    stem = os.path.splitext(os.path.basename(pack_path.replace("\\", "/")))[0].lower()
+    return stem in _ATTILA_PLACEHOLDER_STEMS
+
+
 def _try_texture_candidate(
     candidate: str,
     *,
@@ -59,6 +78,21 @@ def _try_texture_candidate(
                 alt = stem + suffix + ext
                 if os.path.isfile(alt):
                     return alt
+    elif int(texture_type) in (_TT_DIFFUSE, _TT_BASE_COLOUR):
+        # Seasonal diffuse fallback for Attila/Rome II vegetation textures
+        # (e.g. foo_diffuse.dds <-> foo_su_diffuse.dds / _sp_ / _au_ / _wi_).
+        lower_stem = stem.lower()
+        base_stem: str | None = None
+        for suffix in _DIFFUSE_STEM_SUFFIXES:
+            if lower_stem.endswith(suffix):
+                base_stem = stem[: len(stem) - len(suffix)]
+                break
+        if base_stem:
+            for suffix in _DIFFUSE_STEM_SUFFIXES:
+                for ext in _ALT_EXTENSIONS:
+                    alt = base_stem + suffix + ext
+                    if os.path.isfile(alt):
+                        return alt
     return None
 
 
@@ -80,12 +114,21 @@ def resolve_texture_path(
         if found is not None:
             return found
     if fallback_dir:
-        found = _try_texture_candidate(
-            os.path.join(fallback_dir, os.path.basename(rel)),
-            texture_type=texture_type,
-        )
-        if found is not None:
-            return found
+        basename = os.path.basename(rel)
+        species_dir = os.path.basename(os.path.normpath(fallback_dir))
+        parent_dir = os.path.dirname(os.path.normpath(fallback_dir))
+        search_dirs = [
+            fallback_dir,
+            os.path.join(parent_dir, "textures", species_dir),
+            os.path.join(parent_dir, "textures"),
+        ]
+        for sdir in search_dirs:
+            found = _try_texture_candidate(
+                os.path.join(sdir, basename),
+                texture_type=texture_type,
+            )
+            if found is not None:
+                return found
     return None
 
 
@@ -100,6 +143,11 @@ def preview_textures_and_alpha(
     binary (`texture_path_stem`), from which the engine loads both diffuse and
     normal maps at runtime. Grass (`3`) and tree billboards (`8`) load only the
     diffuse texture (no normal map) with alpha cutout.
+
+    Attila / Rome II `tree` (`74`) is opaque bark, while `tree_leaf` (`75`),
+    `tree_billboard_material` (`89`), and `grass` (`69`) use alpha cutout and
+    skip engine placeholder slots (`test_gray`, `test_gloss_map`, etc.) for
+    clean viewport previews.
     """
     tex_list = [(int(t), p) for t, p in textures if p]
     if material_id is None:
@@ -123,6 +171,14 @@ def preview_textures_and_alpha(
         return tex_list, alpha
     if mid in (rf.MAT_S2_GRASS, rf.MAT_S2_TREE_BILLBOARD):
         return tex_list, "TRANSPARENT"
+    if mid in rf.ATTILA_VEG_MATERIAL_IDS:
+        filtered = [
+            (t, p)
+            for t, p in tex_list
+            if not _is_attila_placeholder_texture(p)
+        ]
+        alpha = "OPAQUE" if mid == rf.MAT_TREE else "TRANSPARENT"
+        return filtered, alpha
     return tex_list, default_alpha
 
 

@@ -50,6 +50,8 @@ def collection_caps(container: str, version: int) -> set[str]:
         caps = {"lod_ladder", "lod_levels", "camera_distance", "auto_lods", "lod_overrides", "skeleton_name"}
         if v in rf.SHOGUN2_VERSIONS:
             caps.add("tree_collision")
+        if v in (5, 6):
+            caps.add("attila_tech_cs2")
         if v == 0:
             caps.discard("skeleton_name")
         if v >= 5:

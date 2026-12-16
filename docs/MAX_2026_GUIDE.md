@@ -52,6 +52,20 @@ Total War binary formats store positions and animation translations in **metres*
 
 ---
 
+## Total War: Attila / Rome II Vegetation & Battle Grass (`.rigid_model_v2`, `*_tech.cs2.parsed`, `v5–v6`)
+
+- **All Four Attila Vegetation & Grass Material Types**:
+  - **Tree Trunks & Branches (`mat 74 — tree`)** and **Canopy Leaves & Shrubs (`mat 75 — tree_leaf`)**: RMV2 `v6`, declared vertex format `6` (`VEGETATION`, 60-byte stride: float16 `pos0`, `pos1`, `normal`, `tangent`, `binormal`, `uv0`, `weights_and_bone` `[w0, w1, b0, b1]`, and `colour` `[R, G, B, sway_alpha]`), `shader = "default_dry"`, default `skeleton_name = "tree"`. Reconstructs bind-pose positions via `(M0 * pos0) * w0 + (M1 * pos1) * w1` (automatically inferring and propagating the species Bone 1 fall-pivot offset from blended trunk vertices to sibling leaf submeshes so canopies align accurately with `_tech.cs2.parsed`).
+  - **Distant Tree Billboards (`mat 89 — tree_billboard_material`)**: RMV2 `v6`, declared vertex format `7` (`POSITION_UV`, 12-byte stride: float16 `pos` + `uv0`), `shader = "default"`, 4-vertex/2-triangle quad spanning `x ∈ [-R, +R]`, `y ∈ [0, H]`, `z = 0` with `u ∈ [0, 0.25]` and `*_billboard_diffuse.dds`. Use **Generate Billboard (89)** in the **Model & LODs** tab to build or refresh a vanilla-spec billboard quad automatically from your 3D LODs' bounding cylinder.
+  - **Battle Grass (`mat 69 — grass`, `v5` & `v6`)**: Declared vertex format `5` (`GRASS`, 28-byte stride: half4 `pos`, float2 `uv0`, BGRA-swizzled lighting `normal`, geometric `face_normal`, and `colour` with wind-sway alpha), unshared per-triangle corners (`index[k] == k`), and automatic game-space `face_normal` recomputation on export.
+- **Per-Instance Tint Palette & Bone 1 Offset UI**: In the **Mesh & Textures** tab on RMV2 `v5`/`v6` assets, use **Quick Preset** (`Tree Bark (74)`, `Tree Leaf / Shrub (75)`, `Tree Billboard (89)`, `Battle Grass (69)`), edit the **3 Instance Tint Colours** (`vec4_params` indices `1, 2, 3`) via swatches or RGB spinboxes, and inspect/adjust the **Bone 1 Offset XYZ (m)**.
+- **Companion `*_tech.cs2.parsed` (Collision Hull & Fire VFX Emitters)**:
+  - On import of RMV2 `v5`/`v6` models, companion `<stem>_tech.cs2.parsed` files are auto-detected and their fire/smoke VFX emitter transforms are stored on the Model Root. Enable **Import `_tech.cs2.parsed` Fire VFX helpers** in the import dialog (or click **Spawn / Edit Fire VFX** in **Model & LODs**) to move or edit emitter `Point` helpers directly in the 3ds Max viewport, or click **Auto-Gen 2 Emitters** for scratch trees.
+  - On export (when **Write companion `_tech.cs2.parsed`** is checked and enabled on the Model Root), the exporter rebuilds `<stem>_tech.cs2.parsed` directly from the lowest 3D LOD's triangles (excluding `mat 89` billboards), writing all 81-byte face/edge records and per-emitter face groups from live `TechVFX` helpers (or stored emitters / auto-generated defaults).
+- **`tree_metadata.txt` Helper & Clean Viewport Previews**: Automatically looks up `battleterrain/vegetation/trees/tree_metadata.txt` on import to populate `CollX/Y/Z`, `CollHeight`, `CollRadius`, and `Burnable` in **Model & LODs** with a **Copy Row** button for TSV export. Viewport previews enable alpha cutout on `tree_leaf (75)`, `tree_billboard_material (89)`, and `grass (69)`, keep `tree (74)` opaque, skip dummy placeholder slots (`test_gray`, `test_gloss_map`, `test_black`, `flatnormal`), and resolve seasonal diffuse fallbacks (`_su/_sp/_au/_wi_diffuse`) and sibling `../textures/<species>/` folders.
+
+---
+
 ## Import Workflow, Persistent Dialogs, Helpers & Multi-File Import
 
 - **Persistent Import Settings**: All import dialogs (`RMV2`, `Anim`, `ARM`/`RIGID`, `VMPF`, `VWM`, `RMA`) automatically remember their last-used checkbox, dropdown, scale, directory, and texture root options across close/reopen and 3ds Max restarts via `QSettings`.

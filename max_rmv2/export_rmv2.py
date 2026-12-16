@@ -9,10 +9,11 @@ from typing import Any
 
 import numpy as np
 
+from tw_formats import cs2_parsed as cp
 from tw_formats import rmv2_format as rf
 from tw_formats import utils
 
-from . import math3d, mesh_build, metadata, scene_layout, skeleton
+from . import import_rmv2, math3d, mesh_build, metadata, scene_layout, skeleton
 from .max_backend import MaxSceneBackend, get_default_backend
 
 _BONE_PATTERN = re.compile(r"^bone_(\d+)$")
@@ -29,6 +30,12 @@ _SHOGUN2_WRITABLE_FORMATS = (
     rf.VF_S2_TREE_BILLBOARD,
     rf.VF_VEGETATION,
 )
+_ATTILA_MAT_REQUIRED_FMT: dict[int, int] = {
+    rf.MAT_TREE: rf.VF_VEGETATION,
+    rf.MAT_TREE_LEAF: rf.VF_VEGETATION,
+    rf.MAT_TREE_BILLBOARD: rf.VF_POSITION_UV,
+    rf.MAT_GRASS: rf.VF_GRASS,
+}
 
 
 class ExportError(Exception):
@@ -55,6 +62,10 @@ def _is_physics(settings: metadata.MeshSettings) -> bool:
 
 def _resolve_material_id(settings: metadata.MeshSettings, fmt: int) -> int:
     if settings.material_id == "AUTO":
+        if fmt == rf.VF_VEGETATION:
+            return rf.MAT_TREE
+        if fmt == rf.VF_GRASS:
+            return rf.MAT_GRASS
         return rf.MAT_DEFAULT if fmt == rf.VF_STATIC else rf.MAT_WEIGHTED
     if settings.material_id == "OTHER":
         return int(settings.material_id_raw)
@@ -427,6 +438,23 @@ def _resolve_vertex_format(
             return rf.VF_S2_STATIC_NO_UV2
         return fmt
 
+    if int(version) in (5, 6):
+        cfg_mid = _configured_s2_material_id(settings)
+        req_fmt = _ATTILA_MAT_REQUIRED_FMT.get(cfg_mid) if cfg_mid is not None else None
+        if req_fmt is not None:
+            if choice == "AUTO":
+                return req_fmt
+            fmt = metadata.VERTEX_FORMAT_TO_INT.get(choice, req_fmt)
+            if fmt != req_fmt:
+                if format_override is None:
+                    warnings.append(
+                        f"{obj_name}: Attila/Rome II material_id={cfg_mid} requires "
+                        f"{rf.VERTEX_FORMAT_NAMES.get(req_fmt, req_fmt)}; exporting as "
+                        f"{rf.VERTEX_FORMAT_NAMES.get(req_fmt, req_fmt)}"
+                    )
+                return req_fmt
+            return fmt
+
     if choice not in metadata.VERTEX_FORMAT_TO_INT:
         choice = "AUTO"
     if choice != "AUTO":
@@ -665,6 +693,15 @@ def _material_from_settings(
     mat.vec4_params = [
         (int(i), tuple(float(x) for x in v)) for i, v in extra.get("vec4_params", [])
     ]
+    if mat.material_id in rf.ATTILA_VEG_TREE_MATERIAL_IDS:
+        present_vec4 = {idx for idx, _ in mat.vec4_params}
+        missing = [
+            (idx, metadata.DEFAULT_ATTILA_TINTS[idx - 1])
+            for idx in (1, 2, 3)
+            if idx not in present_vec4
+        ]
+        if missing:
+            mat.vec4_params = missing + mat.vec4_params
 
     if options.get("write_attach_points", True):
         mat.attachment_points = list(attach_points)
@@ -700,11 +737,21 @@ def _assemble_model(
             section_tail = b""
 
     declared_section = int(extra.get("declared_section_size") or 0)
+    shader_name = settings.shader_name
+    if not shader_name:
+        if getattr(material, "material_id", None) in (
+            rf.MAT_TREE,
+            rf.MAT_TREE_LEAF,
+            rf.MAT_GRASS,
+        ):
+            shader_name = "default_dry"
+        else:
+            shader_name = rf.DEFAULT_SHADER_NAME
     return rf.RmvModel(
         material=material,
         mesh=mesh,
         render_flag=int(settings.render_flag),
-        shader_name=settings.shader_name or rf.DEFAULT_SHADER_NAME,
+        shader_name=shader_name,
         shader_extra=shader_extra,
         shader_zero=shader_zero,
         section_tail=section_tail,
@@ -1525,17 +1572,23 @@ def build_model(
 
     if fmt == rf.VF_S2_GRASS:
         mesh = _build_s2_grass_mesh(extracted, obj_name)
+    elif fmt == rf.VF_GRASS:
+        mesh = _build_attila_grass_mesh(extracted, obj_name)
     elif fmt in (rf.VF_S2_TREE_V3, rf.VF_S2_TREE_LEGACY):
         resolved_mid = _configured_s2_material_id(settings) or _S2_FMT_DEFAULT_MAT.get(
             fmt, rf.MAT_S2_TREE_BRANCH
         )
         mesh = _build_s2_tree_mesh(backend, obj, extracted, resolved_mid, obj_name)
     else:
-        weld_colours = (
-            np.zeros((int(extracted["nl"]), 4), dtype=np.float32)
-            if (fmt == rf.VF_S2_TREE_BILLBOARD and not extracted.get("has_colours", True))
-            else extracted["colours"]
-        )
+        if fmt == rf.VF_S2_TREE_BILLBOARD and not extracted.get("has_colours", True):
+            weld_colours = np.zeros((int(extracted["nl"]), 4), dtype=np.float32)
+        elif fmt == rf.VF_VEGETATION and not extracted.get("has_colours", True):
+            weld_colours = np.tile(
+                np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float32),
+                (int(extracted["nl"]), 1),
+            )
+        else:
+            weld_colours = extracted["colours"]
         welded = weld_loops(
             extracted["loop_vidx"],
             extracted["tri_loops"],
@@ -1547,7 +1600,12 @@ def build_model(
             weld_colours,
             extracted["mirrored"],
             quantize_half_uv=fmt
-            not in (rf.VF_S2_STATIC_FLOAT, rf.VF_GRASS, rf.VF_S2_TREE_BILLBOARD),
+            not in (
+                rf.VF_S2_STATIC_FLOAT,
+                rf.VF_GRASS,
+                rf.VF_S2_TREE_BILLBOARD,
+                rf.VF_VEGETATION,
+            ),
             max_vertices=65536,
             obj_name=obj_name,
         )
@@ -1565,9 +1623,36 @@ def build_model(
 
         layout = rf.extra_channels(fmt)
         if layout:
-            for key, values in mesh_build.load_extra_attributes(backend, obj, layout).items():
+            loaded_extras = mesh_build.load_extra_attributes(backend, obj, layout)
+            for key, values in loaded_extras.items():
                 if len(values) == nv:
                     mesh.extras[key] = values[src_vidx]
+
+        if fmt == rf.VF_VEGETATION:
+            bone1_off = metadata.get_attila_bone1_offset(settings)
+            mesh.vegetation_bone1_offset = (
+                float(bone1_off[0]),
+                float(bone1_off[1]),
+                float(bone1_off[2]),
+            )
+            if "weights_and_bone" not in mesh.extras:
+                wb_stored = mesh_build.load_extra_attributes(
+                    backend, obj, {"weights_and_bone": 4}
+                ).get("weights_and_bone")
+                if (
+                    wb_stored is not None
+                    and len(wb_stored) > 0
+                    and np.allclose(wb_stored, wb_stored[0], atol=1e-4)
+                ):
+                    wb_row = np.asarray(wb_stored[0], dtype=np.float32)
+                else:
+                    resolved_mid = _resolve_material_id(settings, fmt)
+                    wb_row = (
+                        np.array([0.0, 1.0, 2.0, 0.0], dtype=np.float32)
+                        if resolved_mid == rf.MAT_TREE_LEAF
+                        else np.array([1.0, 0.0, 1.0, 2.0], dtype=np.float32)
+                    )
+                mesh.extras["weights_and_bone"] = np.tile(wb_row, (vcount, 1))
 
         if k:
             mesh.bone_indices = vert_bone_idx[src_vidx]
@@ -1597,6 +1682,291 @@ def build_model(
         backend, obj, material, mesh.positions, scale, world_mat4, warnings
     )
     return _assemble_model(settings, material, mesh)
+
+
+def _build_attila_grass_mesh(
+    extracted: dict[str, Any],
+    obj_name: str,
+) -> rf.RmvMeshData:
+    """Build unshared per-triangle Attila / Rome II battle grass geometry (`VF_GRASS`, 28B).
+
+    Matches CA's `rigidgrass` shader contract: every triangle owns 3 dedicated
+    corners (`index[k] == k`) with an exact game-space `face_normal` (`NORMAL1`)
+    and BGRA-swizzled lighting `normal` (`NORMAL0`) and `COLOR0`. Unpainted
+    scratch meshes default to neutral white RGB with zero sway alpha `(1,1,1,0)`.
+    """
+    tri_loops = np.asarray(extracted["tri_loops"], dtype=np.int32).reshape(-1, 3)
+    if not extracted["mirrored"]:
+        tri_loops = utils.reverse_winding(tri_loops)
+    flat_loops = tri_loops.ravel()
+    vcount = len(flat_loops)
+    if vcount > 65536:
+        raise ExportError(
+            f"{obj_name}: {vcount} Attila grass corner vertices exceeds "
+            "the 16-bit index limit (65536)"
+        )
+
+    src_vidx = extracted["loop_vidx"][flat_loops]
+    pos_g = np.asarray(extracted["positions_game"][src_vidx], dtype=np.float32)
+    normals_g = utils.normalize_rows(
+        np.asarray(extracted["normals_g"][flat_loops], dtype=np.float64),
+        fallback=(0.0, 1.0, 0.0),
+    ).astype(np.float32)
+    uv0_g = np.asarray(extracted["uv0_g"][flat_loops], dtype=np.float32)
+    if extracted.get("has_colours", True):
+        colours_g = np.clip(
+            np.asarray(extracted["colours"][flat_loops], dtype=np.float32), 0.0, 1.0
+        )
+    else:
+        colours_g = np.tile(
+            np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float32), (vcount, 1)
+        )
+
+    p_tri = pos_g.astype(np.float64).reshape(-1, 3, 3)
+    fn_tri = utils.normalize_rows(
+        np.cross(p_tri[:, 1] - p_tri[:, 0], p_tri[:, 2] - p_tri[:, 0]),
+        fallback=(0.0, 1.0, 0.0),
+    ).astype(np.float32)
+    face_normals_g = np.repeat(fn_tri, 3, axis=0)
+
+    mesh = rf.RmvMeshData.empty(vcount, 0)
+    mesh.positions = pos_g
+    mesh.normals = normals_g
+    mesh.uv0 = uv0_g
+    mesh.colours = colours_g
+    mesh.extras["face_normal"] = face_normals_g
+    mesh.indices = np.arange(vcount, dtype=np.uint16)
+    return mesh
+
+
+def _compute_3d_bbox_game(
+    backend: MaxSceneBackend,
+    root: Any,
+    export_scale: float,
+) -> tuple[np.ndarray, np.ndarray, list[Any]]:
+    """Compute game-space union `(bbox_min, bbox_max, 3d_mesh_nodes)` across non-billboard LODs."""
+    lods = scene_layout.lod_children(backend, root)
+    nodes_3d: list[Any] = []
+    if lods:
+        for _level, lod_node in lods:
+            for m in scene_layout.mesh_nodes_in_lod(backend, lod_node):
+                if not metadata.is_attila_billboard_settings(
+                    metadata.read_mesh_settings(backend, m)
+                ):
+                    nodes_3d.append(m)
+    else:
+        for m in scene_layout.mesh_nodes_under_root(backend, root):
+            if not metadata.is_attila_billboard_settings(
+                metadata.read_mesh_settings(backend, m)
+            ):
+                nodes_3d.append(m)
+
+    mins: list[np.ndarray] = []
+    maxs: list[np.ndarray] = []
+    for node in nodes_3d:
+        extracted = extract_mesh_arrays(
+            backend,
+            node,
+            export_scale,
+            include_world_translation=True,
+        )
+        if extracted is None or len(extracted["positions_game"]) == 0:
+            continue
+        pts = extracted["positions_game"]
+        mins.append(pts.min(axis=0))
+        maxs.append(pts.max(axis=0))
+    if not mins:
+        raise ExportError(
+            "Cannot compute 3D bounds: no non-billboard mesh geometry found under this Model Root"
+        )
+    return np.min(mins, axis=0), np.max(maxs, axis=0), nodes_3d
+
+
+def auto_generate_tech_cs2_vfx(
+    backend: MaxSceneBackend,
+    root: Any,
+    *,
+    auto_unit_scale: bool = True,
+    global_scale: float = 1.0,
+    spawn_helpers: bool = False,
+) -> list[dict[str, Any]]:
+    """Generate 2 default fire VFX emitters from the 3D bounds under `root` and store on `RootSettings`."""
+    rs = metadata.read_root_settings(backend, root)
+    if rs is None:
+        raise ExportError("Selected node is not under a Total War Model Root.")
+    exp_scale = math3d.resolve_export_scale(backend, global_scale, auto_unit_scale)
+    imp_scale = math3d.resolve_import_scale(backend, global_scale, auto_unit_scale)
+    bmin, bmax, _ = _compute_3d_bbox_game(backend, root, exp_scale)
+    emitters = cp.default_fire_vfx_emitters(np.vstack([bmin, bmax]))
+    rs.has_tech_cs2 = True
+    rs.tech_cs2_vfx_emitters = [
+        {"name": em.name, "matrix": [float(v) for v in em.matrix]}
+        for em in emitters
+    ]
+    metadata.write_root_settings(backend, root, rs)
+    if spawn_helpers:
+        import_rmv2.spawn_tech_cs2_vfx_helpers(
+            backend, root, scale=imp_scale, replace=True
+        )
+    return rs.tech_cs2_vfx_emitters
+
+
+def create_attila_billboard_node(
+    backend: MaxSceneBackend,
+    root: Any,
+    *,
+    auto_unit_scale: bool = True,
+    global_scale: float = 1.0,
+) -> tuple[Any, dict[str, float]]:
+    """Create or replace a vanilla-spec 4-vertex Attila distant billboard (`mat 89`) on the furthest LOD.
+
+    Matches `FUN_11883540`: 4 vertices spanning `x in [-R, +R]`, `y in [0, H]`,
+    `z = 0` with `u in [0.0, 0.25]` and `v in [0.0, 1.0]`, declared vertex
+    format `7` (`VF_POSITION_UV` + `MAT_TREE_BILLBOARD`), and `shader="default"`.
+    """
+    rs = metadata.read_root_settings(backend, root)
+    if rs is None:
+        raise ExportError("Selected node is not under a Total War Model Root.")
+
+    exp_scale = math3d.resolve_export_scale(backend, global_scale, auto_unit_scale)
+    imp_scale = math3d.resolve_import_scale(backend, global_scale, auto_unit_scale)
+    bmin, bmax, nodes_3d = _compute_3d_bbox_game(backend, root, exp_scale)
+
+    radius = max(
+        0.25,
+        float(abs(bmin[0])),
+        float(abs(bmax[0])),
+        float(abs(bmin[2])),
+        float(abs(bmax[2])),
+    )
+    height = max(0.5, float(bmax[1]))
+
+    root_name = backend.get_node_name(root)
+    lods = scene_layout.lod_children(backend, root, include_empty=True)
+
+    target_lod = None
+    existing_bb = None
+    if lods:
+        last_level, last_lod = lods[-1]
+        last_meshes = scene_layout.mesh_nodes_in_lod(backend, last_lod)
+        bb_meshes = [
+            m
+            for m in last_meshes
+            if metadata.is_attila_billboard_settings(
+                metadata.read_mesh_settings(backend, m)
+            )
+        ]
+        if bb_meshes:
+            target_lod = last_lod
+            existing_bb = bb_meshes[0]
+        elif not last_meshes:
+            target_lod = last_lod
+        else:
+            new_level = int(last_level) + 1
+            target_lod = scene_layout.new_lod(
+                backend,
+                root,
+                f"{root_name}_lod{new_level}",
+                level=new_level,
+                camera_distance=metadata.default_camera_distance(
+                    new_level, rs.version, new_level + 1
+                ),
+                quality_level=0,
+                lod_values_set=True,
+                scale=imp_scale,
+            )
+    else:
+        target_lod = scene_layout.new_lod(
+            backend,
+            root,
+            f"{root_name}_lod0",
+            level=0,
+            camera_distance=500.0,
+            quality_level=0,
+            lod_values_set=True,
+            scale=imp_scale,
+        )
+
+    # Derive billboard diffuse path and copy tint colours from LOD0 vegetation mesh if present
+    bb_tex_path = f"{root_name}_billboard_diffuse.dds"
+    copied_tints: list[list[float]] | None = None
+    for m in nodes_3d:
+        ms = metadata.read_mesh_settings(backend, m)
+        if copied_tints is None and metadata.is_attila_tint_settings(ms):
+            copied_tints = metadata.get_attila_tint_colours(ms)
+        for slot in ms.textures:
+            if slot.type_as_int() == rf.TEXTURE_TYPE_DIFFUSE and slot.path:
+                norm = slot.path.replace("\\", "/")
+                tdir = os.path.dirname(norm)
+                if tdir:
+                    bb_tex_path = f"{tdir}/{root_name}_billboard_diffuse.dds"
+                    break
+        if "/" in bb_tex_path:
+            break
+
+    if existing_bb is not None:
+        backend.delete_node(existing_bb)
+
+    # Game-space vertices matching vanilla beech_a / acacia_a / stonea:
+    # v0=(-R, H, 0), v1=(+R, 0, 0), v2=(-R, 0, 0), v3=(+R, H, 0)
+    # Game UVs: (0.25, 0), (0, 1), (0.25, 1), (0, 0); game indices: [0,2,1, 0,1,3]
+    pos_game = np.array(
+        [
+            [-radius, height, 0.0],
+            [radius, 0.0, 0.0],
+            [-radius, 0.0, 0.0],
+            [radius, height, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    uv_game = np.array(
+        [
+            [0.25, 0.0],
+            [0.0, 1.0],
+            [0.25, 1.0],
+            [0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    idx_game = np.array([0, 2, 1, 0, 1, 3], dtype=np.uint16)
+
+    bb_mesh = rf.RmvMeshData.empty(4, 0)
+    bb_mesh.positions = pos_game
+    bb_mesh.uv0 = uv_game
+    bb_mesh.indices = idx_game
+
+    bb_settings = metadata.MeshSettings(
+        model_name="generated_billboard",
+        vertex_format="POSITION_UV",
+        material_id="tree_billboard_material",
+        material_id_raw=rf.MAT_TREE_BILLBOARD,
+        alpha_mode="NONE",
+        render_flag=0,
+        shader_name=rf.DEFAULT_SHADER_NAME,
+        textures=[metadata.TextureSlot.from_int(rf.TEXTURE_TYPE_DIFFUSE, bb_tex_path)],
+        textures_initialized=True,
+    )
+    if copied_tints is not None:
+        metadata.set_attila_tint_colours(bb_settings, copied_tints)
+
+    lod_layer = backend.get_node_name(target_lod)
+    node = mesh_build.build_mesh_node(
+        backend=backend,
+        name=f"{root_name}_billboard",
+        mesh_data=bb_mesh,
+        version=rs.version,
+        scale=imp_scale,
+        pivot_max=np.zeros(3, dtype=np.float64),
+        settings=bb_settings,
+        parent=target_lod,
+        layer_name=lod_layer,
+        skeleton_root=None,
+        warnings=[],
+        create_smoothing_groups=False,
+        import_explicit_normals=False,
+        import_as_editable_poly=False,
+    )
+    return node, {"radius": radius, "height": height}
 
 
 def _export_lods(
@@ -1638,6 +2008,7 @@ def _export_lods(
     rmv = rf.RmvFile(version=version, skeleton_name=skeleton_name)
     built_cache: dict[tuple[int, float, str | None], rf.RmvModel | None] = {}
     any_skinned = False
+    any_attila_tree = False
 
     for info, objs in lods:
         lod = rf.RmvLod(
@@ -1672,6 +2043,8 @@ def _export_lods(
                 and model.material.material_id != rf.MAT_WEIGHTED_CLOTH
             ):
                 any_skinned = True
+            if model.material.material_id in rf.ATTILA_VEG_TREE_MATERIAL_IDS:
+                any_attila_tree = True
             lod.models.append(model)
             sources.append(obj)
 
@@ -1680,7 +2053,10 @@ def _export_lods(
         _follow_cloths(backend, lod.models, sources, warnings)
         rmv.lods.append(lod)
 
-    if any_skinned and not skeleton_name:
+    if version == 6 and any_attila_tree and not rmv.skeleton_name:
+        rmv.skeleton_name = "tree"
+
+    if any_skinned and not rmv.skeleton_name:
         warnings.append(
             "File contains skinned meshes but no skeleton name is set; "
             "the game needs it to animate the model"
@@ -1697,6 +2073,7 @@ def _export_lods(
         "triangles": sum(len(m.mesh.indices) // 3 for lod in rmv.lods for m in lod.models),
         "bytes": len(blob),
         "collision_bytes": 0,
+        "tech_cs2_bytes": 0,
     }
 
     should_write_collision = (
@@ -1757,6 +2134,62 @@ def _export_lods(
         with open(f"{filepath}.collision", "wb") as col_handle:
             col_handle.write(col_blob)
         stats["collision_bytes"] = len(col_blob)
+
+    should_write_tech_cs2 = (
+        version in (5, 6)
+        and bool(options.get("write_tech_cs2", True))
+        and (
+            bool(options.get("force_tech_cs2", False))
+            or (rs is not None and bool(rs.has_tech_cs2))
+        )
+    )
+    if should_write_tech_cs2:
+        lod_3d_models: list[rf.RmvModel] = []
+        for lod in reversed(rmv.lods):
+            non_bb = [
+                m
+                for m in lod.models
+                if m.material.material_id != rf.MAT_TREE_BILLBOARD
+                and m.mesh.vertex_count > 0
+                and len(m.mesh.indices) >= 3
+            ]
+            if non_bb:
+                lod_3d_models = non_bb
+                break
+        if lod_3d_models:
+            exp_scale = math3d.resolve_export_scale(
+                backend,
+                float(options.get("global_scale", 1.0)),
+                bool(options.get("auto_unit_scale", True)),
+            )
+            emitters: list[cp.Cs2ParsedVfxEmitter] | None = (
+                import_rmv2.read_tech_cs2_vfx_helpers(backend, root, exp_scale)
+                if root is not None
+                else []
+            )
+            if not emitters and rs is not None and rs.tech_cs2_vfx_emitters:
+                emitters = [
+                    cp.Cs2ParsedVfxEmitter(
+                        name=str(em.get("name") or cp.DEFAULT_FIRE_VFX_NAME),
+                        matrix=tuple(float(v) for v in em["matrix"][:16]),
+                    )
+                    for em in rs.tech_cs2_vfx_emitters
+                    if isinstance(em.get("matrix"), (list, tuple))
+                    and len(em["matrix"]) >= 16
+                ]
+            tech = cp.build_cs2_parsed_from_meshes(
+                [(m.mesh.positions, m.mesh.indices) for m in lod_3d_models],
+                emitters=emitters or None,
+            )
+            cs2_blob = cp.save_cs2_parsed(tech)
+            cs2_path = cp.companion_cs2_parsed_path(filepath)
+            with open(cs2_path, "wb") as cs2_handle:
+                cs2_handle.write(cs2_blob)
+            stats["tech_cs2_bytes"] = len(cs2_blob)
+        else:
+            warnings.append(
+                "Skipped _tech.cs2.parsed: no non-billboard 3D LOD geometry found"
+            )
 
     return stats, warnings
 

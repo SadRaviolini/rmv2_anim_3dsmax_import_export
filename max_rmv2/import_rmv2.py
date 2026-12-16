@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from tw_formats import cs2_parsed as cp
 from tw_formats import rmv2_format as rf
 
 from . import materials as rmv2_materials
@@ -27,6 +28,140 @@ _S2_TREE_ROLE: dict[int, str] = {
     rf.MAT_S2_TREE_BILLBOARD: "billboard",
     rf.MAT_S2_TREE_DECAL: "decal",
 }
+
+TECH_VFX_GROUP_KIND = "TECH_VFX_GROUP"
+TECH_VFX_EMITTER_KIND = "TECH_VFX_EMITTER"
+
+
+def _vfx_matrix_game_to_max_mat4(matrix: tuple[float, ...] | list[float], scale: float) -> np.ndarray:
+    """Convert a row-major 4x4 game-space `_tech.cs2.parsed` VFX matrix to a 3ds Max world mat4."""
+    m = np.asarray(matrix, dtype=np.float64).reshape(4, 4)
+    conv = math3d.GAME_TO_MAX_M3
+    # Row-major v_row @ M => column-vector rotation is M[:3, :3].T
+    rot_game = m[:3, :3].T
+    rot_max = conv @ rot_game @ conv.T
+    pos_max = np.array(math3d.game_to_max_v((m[3, 0], m[3, 1], m[3, 2])), dtype=np.float64) * float(scale)
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = rot_max
+    out[:3, 3] = pos_max
+    return out
+
+
+def _vfx_matrix_max_mat4_to_game(mat4: np.ndarray, export_scale: float) -> tuple[float, ...]:
+    """Convert a 3ds Max world mat4 back into a row-major 4x4 game-space `_tech.cs2.parsed` VFX matrix."""
+    m = np.asarray(mat4, dtype=np.float64)
+    conv = math3d.GAME_TO_MAX_M3
+    rot_col = conv.T @ m[:3, :3] @ conv
+    # Normalize basis rows cleanly
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = rot_col.T
+    tx, ty, tz = math3d.max_to_game_v(m[:3, 3])
+    out[3, 0] = float(tx) * float(export_scale)
+    out[3, 1] = float(ty) * float(export_scale)
+    out[3, 2] = float(tz) * float(export_scale)
+    out[3, 3] = 1.0
+    return tuple(float(v) for v in out.ravel())
+
+
+def find_tech_vfx_group(backend: MaxSceneBackend, root: Any) -> Any | None:
+    """Find an existing `TECH_VFX_GROUP` helper child under `root`, if any."""
+    if root is None:
+        return None
+    for child in backend.get_node_children(root):
+        if metadata.read_node_kind(backend, child) == TECH_VFX_GROUP_KIND:
+            return child
+    return None
+
+
+def read_tech_cs2_vfx_helpers(
+    backend: MaxSceneBackend,
+    root: Any | None,
+    export_scale: float = 1.0,
+) -> list[cp.Cs2ParsedVfxEmitter]:
+    """Read live `TECH_VFX_EMITTER` Point helpers under `root`, or return `[]` if none exist."""
+    group = find_tech_vfx_group(backend, root)
+    if group is None:
+        return []
+    emitters: list[cp.Cs2ParsedVfxEmitter] = []
+    for child in backend.get_node_children(group):
+        raw = backend.get_app_data(child, metadata.APP_DATA_SLOT_META)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or data.get("node_kind") != TECH_VFX_EMITTER_KIND:
+            continue
+        vfx_name = str(data.get("vfx_name") or cp.DEFAULT_FIRE_VFX_NAME)
+        mat4 = backend.get_node_transform_mat4(child)
+        emitters.append(
+            cp.Cs2ParsedVfxEmitter(
+                name=vfx_name,
+                matrix=_vfx_matrix_max_mat4_to_game(mat4, export_scale),
+            )
+        )
+    return emitters
+
+
+def spawn_tech_cs2_vfx_helpers(
+    backend: MaxSceneBackend,
+    root: Any,
+    *,
+    scale: float = 1.0,
+    layer_name: str | None = None,
+    replace: bool = False,
+) -> list[Any]:
+    """Create (or reuse/replace) 3ds Max Point helpers for `RootSettings.tech_cs2_vfx_emitters`."""
+    rs = metadata.read_root_settings(backend, root)
+    if rs is None or not rs.tech_cs2_vfx_emitters:
+        return []
+    root_name = backend.get_node_name(root)
+    parent_layer = layer_name or root_name
+    vfx_layer = f"{parent_layer}_tech_vfx"
+    group = find_tech_vfx_group(backend, root)
+    if group is not None and not replace:
+        existing = [
+            c
+            for c in backend.get_node_children(group)
+            if metadata.read_node_kind(backend, c) == TECH_VFX_EMITTER_KIND
+        ]
+        if existing:
+            return existing
+    if group is not None and replace:
+        for child in list(backend.get_node_children(group)):
+            backend.delete_node(child)
+    if group is None:
+        group = backend.create_dummy(
+            name=f"{root_name}_tech_vfx", parent=root, size=0.1 * float(scale)
+        )
+        backend.set_app_data(
+            group,
+            metadata.APP_DATA_SLOT_META,
+            json.dumps({"node_kind": TECH_VFX_GROUP_KIND}),
+        )
+        backend.ensure_layer(vfx_layer, visible=True, parent_layer=parent_layer)
+        backend.add_node_to_layer(vfx_layer, group)
+
+    created: list[Any] = []
+    for idx, entry in enumerate(rs.tech_cs2_vfx_emitters):
+        vfx_name = str(entry.get("name") or cp.DEFAULT_FIRE_VFX_NAME)
+        mat = entry.get("matrix") or cp.IDENTITY_4X4
+        m4 = _vfx_matrix_game_to_max_mat4(mat, scale)
+        pt = backend.create_point_helper(
+            name=f"vfx_fire_{idx}",
+            mat4=m4,
+            parent=group,
+            size=0.25 * float(scale),
+        )
+        backend.add_node_to_layer(vfx_layer, pt)
+        backend.set_app_data(
+            pt,
+            metadata.APP_DATA_SLOT_META,
+            json.dumps({"node_kind": TECH_VFX_EMITTER_KIND, "vfx_name": vfx_name}),
+        )
+        created.append(pt)
+    return created
 
 
 def _bytes_to_hex(raw: bytes) -> str:
@@ -77,6 +212,10 @@ def _build_extra_json(material: Any, model: rf.RmvModel) -> str:
             extra["alpha_raw"] = int(alpha)
         if material.vec4_params:
             extra["vec4_params"] = [[i, list(v)] for i, v in material.vec4_params]
+        if material.vertex_format == rf.VF_VEGETATION:
+            bone1_off = getattr(model.mesh, "vegetation_bone1_offset", (0.0, 0.0, 0.0))
+            if any(abs(float(v)) > 1e-6 for v in bone1_off):
+                extra["attila_bone1_offset"] = [float(v) for v in bone1_off[:3]]
     elif isinstance(material, rf.Shogun2Material):
         extra["material_kind"] = "shogun2"
         extra["s2_raw"] = _bytes_to_hex(material.raw)
@@ -385,6 +524,23 @@ def _import_single_rmv2(
                 f"Failed to read companion collision '{os.path.basename(collision_path)}': {exc}"
             )
 
+    tech_cs2: cp.Cs2ParsedTechFile | None = None
+    tree_meta: cp.TreeMetadataEntry | None = None
+    if rmv.version in (5, 6):
+        cs2_path = cp.companion_cs2_parsed_path(filepath)
+        if os.path.isfile(cs2_path):
+            try:
+                with open(cs2_path, "rb") as cs2_handle:
+                    tech_cs2 = cp.load_cs2_parsed(cs2_handle.read())
+            except (cp.Cs2ParsedError, OSError) as exc:
+                warnings.append(
+                    f"Failed to read companion '{os.path.basename(cs2_path)}': {exc}"
+                )
+        try:
+            tree_meta = cp.find_tree_metadata_entry(filepath)
+        except OSError:
+            tree_meta = None
+
     if create_helpers:
         root_layer_name = explicit_layer or stem
         root = scene_layout.new_root(
@@ -444,6 +600,29 @@ def _import_single_rmv2(
                 if tree_collision is not None
                 else [0.0, 0.0, 0.0]
             ),
+            has_tech_cs2=tech_cs2 is not None,
+            tech_cs2_vfx_emitters=(
+                [
+                    {"name": em.name, "matrix": [float(v) for v in em.matrix]}
+                    for em in tech_cs2.emitters
+                ]
+                if tech_cs2 is not None
+                else []
+            ),
+            tree_meta_coll_center=(
+                [float(tree_meta.coll_x), float(tree_meta.coll_y), float(tree_meta.coll_z)]
+                if tree_meta is not None
+                else [0.0, 0.0, 0.0]
+            ),
+            tree_meta_coll_height=(
+                float(tree_meta.coll_height) if tree_meta is not None else 0.0
+            ),
+            tree_meta_coll_radius=(
+                float(tree_meta.coll_radius) if tree_meta is not None else 0.0
+            ),
+            tree_meta_burnable=(
+                bool(tree_meta.burnable) if tree_meta is not None else True
+            ),
         )
         metadata.write_root_settings(backend, root, root_settings)
     else:
@@ -469,6 +648,8 @@ def _import_single_rmv2(
         "vertices": 0,
         "triangles": 0,
         "collision": tree_collision is not None,
+        "tech_cs2": tech_cs2 is not None,
+        "tech_cs2_vfx": len(tech_cs2.emitters) if tech_cs2 is not None else 0,
         "nodes": created_nodes,
     }
     lod_pairs: list[tuple[int, Any]] = []
@@ -902,6 +1083,10 @@ def _import_single_rmv2(
                         bone_index=int(ap.bone_index), original_name=ap.name
                     ),
                 )
+        if opts.get("import_tech_cs2_vfx", False) and tech_cs2 is not None and tech_cs2.emitters:
+            spawn_tech_cs2_vfx_helpers(
+                backend, root, scale=scale, layer_name=root_layer_name
+            )
     else:
         scene_layout.show_only_most_detailed_lod_nodes(backend, lod_mesh_groups)
 
@@ -960,6 +1145,8 @@ def import_files(
         "vertices": 0,
         "triangles": 0,
         "collision": False,
+        "tech_cs2": False,
+        "tech_cs2_vfx": 0,
         "nodes": all_nodes,
     }
     used_layers: dict[str, int] = {}
@@ -984,6 +1171,10 @@ def import_files(
             agg_stats["collision"] = bool(agg_stats["collision"]) or bool(
                 stats.get("collision", False)
             )
+            agg_stats["tech_cs2"] = bool(agg_stats["tech_cs2"]) or bool(
+                stats.get("tech_cs2", False)
+            )
+            agg_stats["tech_cs2_vfx"] += int(stats.get("tech_cs2_vfx", 0))
             for w in warns:
                 all_warnings.append(f"{os.path.basename(fp)}: {w}")
 

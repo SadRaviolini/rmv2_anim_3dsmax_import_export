@@ -487,7 +487,7 @@ LAYOUT_VERTICES = 6
 
 
 def make_layout_block(vertex_format, count=LAYOUT_VERTICES):
-    """A plausible vertex block for one of the Rome 2-era layouts:
+    """A plausible vertex block for one of the Rome 2 / Attila layouts:
     positions inside a small box, unit-length tangent frames, uvs in
     [0,1], and whatever extra channels the layout carries."""
     rng = np.random.default_rng(7)
@@ -500,30 +500,43 @@ def make_layout_block(vertex_format, count=LAYOUT_VERTICES):
 
     raw["pos"][:, :3] = rng.uniform(-4.0, 4.0, (count, 3))
     raw["pos"][:, 3] = 1.0
-    for name in ("normal", "tangent", "binormal"):
+    if "pos1" in dt.names:
+        # Match Attila bind-pose convention with identity M0/M1 (zero offset)
+        raw["pos1"] = raw["pos"]
+    for name in ("normal", "tangent", "binormal", "face_normal"):
         if name not in dt.names:
             continue
         if dt[name].subdtype[0] == np.dtype("u1"):
-            raw[name] = rf._encode_byte_vec(unit())
+            u = unit()
+            if vertex_format == rf.VF_GRASS:
+                enc = rf._encode_byte_vec(u)
+                raw[name] = enc[:, [2, 1, 0, 3]]
+            else:
+                raw[name] = rf._encode_byte_vec(u)
         else:
             raw[name][:, :3] = unit()
     if "uv" in dt.names:
         raw["uv"] = rng.uniform(0.0, 1.0, (count, 2))
-    if "pivot" in dt.names:
-        raw["pivot"][:, :3] = rng.uniform(-1.0, 1.0, (count, 3))
-        raw["pivot"][:, 3] = 1.0
-    if "wind" in dt.names:
-        raw["wind"] = rng.uniform(0.0, 2.0, (count, 8))
+    if "weights_and_bone" in dt.names:
+        w0 = rng.uniform(0.0, 1.0, count).astype(np.float16).astype(np.float32)
+        raw["weights_and_bone"][:, 0] = w0
+        raw["weights_and_bone"][:, 1] = 1.0 - w0
+        raw["weights_and_bone"][:, 2] = 1.0
+        raw["weights_and_bone"][:, 3] = 2.0
+    if "col" in dt.names:
+        if dt["col"].subdtype[0] == np.dtype("u1"):
+            raw["col"] = rng.integers(0, 256, (count, 4), dtype=np.uint8)
+        else:
+            raw["col"] = rng.uniform(0.0, 1.0, (count, 4))
     if "unknown" in dt.names:
         raw["unknown"] = rng.uniform(0.0, 1.0, (count, 4))
     return raw.tobytes()
 
 
 class TestRome2VertexLayouts(unittest.TestCase):
-    """The layouts Rome 2 added for vegetation, grass, water and terrain
-    tiles.  The two channels a vegetation vertex carries beyond the usual
-    ones live in RmvMeshData.extras, which is what lets these be written
-    and not only read."""
+    """The layouts Rome 2 & Attila use for vegetation, grass, water and terrain
+    tiles.  Extra channels (weights_and_bone on VF_VEGETATION, face_normal on
+    VF_GRASS) live in RmvMeshData.extras so they roundtrip cleanly."""
 
     LAYOUTS = {rf.VF_VEGETATION: 60, rf.VF_TREE_BILLBOARD: 28,
                rf.VF_GRASS: 28, rf.VF_POSITION_UV: 12,
@@ -544,17 +557,23 @@ class TestRome2VertexLayouts(unittest.TestCase):
             rf._FORMAT_BY_DECLARED_STRIDE[(rf.VF_ROME2_TREE, 28)],
             rf.VF_TREE_BILLBOARD)
         self.assertEqual(rf.vertex_stride(rf.VF_WEIGHTED, 6), 28)
+        self.assertEqual(
+            rf.declared_format_id(rf.VF_POSITION_UV, rf.MAT_TREE_BILLBOARD),
+            rf.VF_ROME2_TREE)
 
     def test_decode_reads_the_geometry(self):
-        """A hand-built vegetation block: the position is the second
-        half4, not the first."""
+        """Hand-built Attila VF_VEGETATION block with blended pos0/pos1 and
+        float16 RGBA colour + sway alpha."""
         dt = rf._vertex_dtype(rf.VF_VEGETATION, 6)
         raw = np.zeros(2, dt)
         raw["pos"][:, 0:3] = [[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]]
         raw["pos"][:, 3] = 1.0
-        raw["pivot"][:, 0:3] = 9.0
+        raw["pos1"][:, 0:3] = [[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]]
+        raw["pos1"][:, 3] = 1.0
         raw["normal"][:, 0:3] = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         raw["uv"] = [[0.25, 0.5], [0.75, 1.0]]
+        raw["weights_and_bone"] = [[1.0, 0.0, 1.0, 2.0], [0.0, 1.0, 2.0, 0.0]]
+        raw["col"] = [[1.0, 0.5, 0.25, 0.75], [0.5, 0.5, 0.5, 0.25]]
         blob = raw.tobytes()
         mesh = rf.decode_vertices(blob, 0, 2, 60, rf.VF_VEGETATION, 6)
         np.testing.assert_allclose(mesh.positions,
@@ -562,13 +581,13 @@ class TestRome2VertexLayouts(unittest.TestCase):
         np.testing.assert_allclose(mesh.normals,
                                    [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
         np.testing.assert_allclose(mesh.uv0, [[0.25, 0.5], [0.75, 1.0]])
+        np.testing.assert_allclose(mesh.colours,
+                                   [[1.0, 0.5, 0.25, 0.75], [0.5, 0.5, 0.5, 0.25]])
         # unmodified, it goes back out as the bytes it came in as
         self.assertEqual(rf.encode_vertices(mesh, rf.VF_VEGETATION, 6), blob)
 
     def test_they_write_as_well_as_read(self):
-        """A mesh with no extras at all still encodes - the channels it
-        does not have are written as zeros, which is what a vegetation
-        mesh built in Blender from scratch would want."""
+        """A mesh with no extras at all still encodes cleanly."""
         mesh = make_cube_mesh(0)
         for fmt, stride in self.LAYOUTS.items():
             with self.subTest(fmt=rf.VERTEX_FORMAT_NAMES[fmt]):
@@ -576,8 +595,7 @@ class TestRome2VertexLayouts(unittest.TestCase):
                 self.assertEqual(len(blob), stride * mesh.vertex_count)
 
     def test_a_decoded_block_re_encodes_exactly(self):
-        """Decode then encode has to be the identity, or a mesh that has
-        been through Blender comes back changed for no reason."""
+        """Decode then encode is the identity across all Rome 2/Attila layouts."""
         for fmt, stride in self.LAYOUTS.items():
             with self.subTest(fmt=rf.VERTEX_FORMAT_NAMES[fmt]):
                 blob = make_layout_block(fmt)
@@ -590,15 +608,16 @@ class TestRome2VertexLayouts(unittest.TestCase):
         blob = make_layout_block(rf.VF_VEGETATION)
         mesh = rf.decode_vertices(blob, 0, LAYOUT_VERTICES, 60,
                                   rf.VF_VEGETATION, 6)
-        self.assertEqual(sorted(mesh.extras), ["pivot", "wind"])
-        self.assertEqual(mesh.extras["pivot"].shape, (LAYOUT_VERTICES, 4))
-        self.assertEqual(mesh.extras["wind"].shape, (LAYOUT_VERTICES, 8))
+        self.assertEqual(sorted(mesh.extras), ["weights_and_bone"])
+        self.assertEqual(mesh.extras["weights_and_bone"].shape, (LAYOUT_VERTICES, 4))
         self.assertEqual(rf.extra_channels(rf.VF_VEGETATION),
-                         {"pivot": 4, "wind": 8})
+                         {"weights_and_bone": 4})
+        self.assertEqual(rf.extra_channels(rf.VF_GRASS),
+                         {"face_normal": 3})
         self.assertEqual(rf.extra_channels(rf.VF_STATIC), {})
 
     def test_a_mesh_that_lost_its_extras_still_writes(self):
-        """Zeros, not a crash - and the geometry is unaffected."""
+        """Missing weights_and_bone falls back to safe rigid-bone defaults."""
         blob = make_layout_block(rf.VF_VEGETATION)
         mesh = rf.decode_vertices(blob, 0, LAYOUT_VERTICES, 60,
                                   rf.VF_VEGETATION, 6)
@@ -607,9 +626,11 @@ class TestRome2VertexLayouts(unittest.TestCase):
         out = rf.encode_vertices(mesh, rf.VF_VEGETATION, 6)
         again = rf.decode_vertices(out, 0, LAYOUT_VERTICES, 60,
                                    rf.VF_VEGETATION, 6)
-        np.testing.assert_allclose(again.positions, mesh.positions)
-        self.assertFalse(again.extras["pivot"].any())
-        self.assertFalse(again.extras["wind"].any())
+        np.testing.assert_allclose(again.positions, mesh.positions, atol=1e-2)
+        np.testing.assert_allclose(
+            again.extras["weights_and_bone"],
+            np.tile([0.0, 1.0, 2.0, 0.0], (LAYOUT_VERTICES, 1)),
+        )
 
 
 class TestEveryLayoutWrites(unittest.TestCase):

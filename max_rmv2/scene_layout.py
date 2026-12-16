@@ -151,7 +151,7 @@ def lod_children(
     lods: list[tuple[int, Any]] = []
     for child in backend.get_node_children(root):
         kind = metadata.read_node_kind(backend, child)
-        if kind in ("ROOT", "SKELETON"):
+        if kind in ("ROOT", "SKELETON", "TECH_VFX_GROUP"):
             continue
         if kind == "LOD":
             ls = metadata.read_lod_settings(backend, child)
