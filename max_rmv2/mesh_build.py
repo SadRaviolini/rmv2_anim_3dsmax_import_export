@@ -470,3 +470,234 @@ def build_combined_mesh_node(
             store_pending_weights(backend, node, all_bi, all_bw)
 
     return node
+
+
+def build_combined_arrays_node(
+    backend: MaxSceneBackend,
+    name: str,
+    parts: list[dict[str, Any]],
+    *,
+    parent: Any | None = None,
+    layer_name: str | None = None,
+    skeleton_root: Any | None = None,
+    create_smoothing_groups: bool = True,
+    import_explicit_normals: bool = True,
+    import_as_editable_poly: bool = False,
+) -> Any:
+    """Combine already-scaled Max-space subobject arrays into one Editable Mesh/Poly with MatIDs."""
+    if not parts:
+        raise MeshBuildError(f"{name}: no subobjects to combine")
+
+    pos_chunks: list[np.ndarray] = []
+    tri_chunks: list[np.ndarray] = []
+    sg_chunks: list[np.ndarray] = []
+    mat_id_chunks: list[np.ndarray] = []
+    uv0_parts: list[np.ndarray | None] = []
+    uv1_parts: list[np.ndarray | None] = []
+    col_parts: list[np.ndarray | None] = []
+    nrm_parts: list[np.ndarray | None] = []
+    weight_parts: list[tuple[np.ndarray | None, np.ndarray | None, int]] = []
+    part_nv: list[int] = []
+
+    any_uv0 = False
+    any_uv1 = False
+    any_col = False
+    any_nrm = False
+    any_weights = False
+    max_k = 0
+    v_offset = 0
+
+    for part in parts:
+        pos_sub = np.asarray(part["positions"], dtype=np.float32).reshape(-1, 3)
+        tris_sub = np.asarray(part["tris"], dtype=np.int32).reshape(-1, 3)
+        n = len(pos_sub)
+        nrm_raw = part.get("normals")
+        nrm_sub = (
+            np.asarray(nrm_raw, dtype=np.float32).reshape(n, 3)
+            if nrm_raw is not None and len(nrm_raw) == n
+            else None
+        )
+        sg_sub = (
+            smoothing.compute_smoothing_groups(pos_sub, tris_sub, nrm_sub)
+            if create_smoothing_groups and len(tris_sub) > 0
+            else np.zeros((len(tris_sub),), dtype=np.uint32)
+        )
+        mat_sub = np.full(
+            (len(tris_sub),), max(1, int(part["mat_id"])), dtype=np.int32
+        )
+
+        pos_chunks.append(pos_sub)
+        tri_chunks.append(tris_sub + v_offset)
+        sg_chunks.append(sg_sub)
+        mat_id_chunks.append(mat_sub)
+        part_nv.append(n)
+        v_offset += n
+
+        uv0_raw = part.get("uv0")
+        if uv0_raw is not None and len(uv0_raw) == n:
+            uv0_parts.append(np.asarray(uv0_raw, dtype=np.float32).reshape(n, 2))
+            any_uv0 = True
+        else:
+            uv0_parts.append(None)
+
+        uv1_raw = part.get("uv1")
+        if uv1_raw is not None and len(uv1_raw) == n:
+            uv1_parts.append(np.asarray(uv1_raw, dtype=np.float32).reshape(n, 2))
+            any_uv1 = True
+        else:
+            uv1_parts.append(None)
+
+        col_raw = part.get("colours")
+        if col_raw is not None and len(col_raw) == n:
+            col_parts.append(np.asarray(col_raw, dtype=np.float32).reshape(n, 4))
+            any_col = True
+        else:
+            col_parts.append(None)
+
+        if nrm_sub is not None:
+            nrm_parts.append(nrm_sub)
+            any_nrm = True
+        else:
+            nrm_parts.append(None)
+
+        b_idx = part.get("bone_indices")
+        b_wgt = part.get("bone_weights")
+        if (
+            n > 0
+            and b_idx is not None
+            and b_wgt is not None
+            and np.asarray(b_idx).ndim == 2
+            and np.asarray(b_idx).shape[1] > 0
+            and len(b_idx) == n
+            and np.any(np.asarray(b_wgt) > 0.0)
+        ):
+            any_weights = True
+            k = int(np.asarray(b_idx).shape[1])
+            max_k = max(max_k, k)
+            weight_parts.append(
+                (
+                    np.asarray(b_idx, dtype=np.int32),
+                    np.asarray(b_wgt, dtype=np.float32),
+                    n,
+                )
+            )
+        else:
+            weight_parts.append((None, None, n))
+
+    all_pos = (
+        np.concatenate(pos_chunks, axis=0)
+        if pos_chunks
+        else np.zeros((0, 3), dtype=np.float32)
+    )
+    all_tris = (
+        np.concatenate(tri_chunks, axis=0)
+        if tri_chunks
+        else np.zeros((0, 3), dtype=np.int32)
+    )
+    all_sgs = (
+        np.concatenate(sg_chunks, axis=0)
+        if sg_chunks
+        else np.zeros((0,), dtype=np.uint32)
+    )
+    all_mat_ids = (
+        np.concatenate(mat_id_chunks, axis=0)
+        if mat_id_chunks
+        else np.zeros((0,), dtype=np.int32)
+    )
+
+    all_uv0 = (
+        np.concatenate(
+            [
+                arr if arr is not None else np.zeros((n_sub, 2), dtype=np.float32)
+                for arr, n_sub in zip(uv0_parts, part_nv)
+            ],
+            axis=0,
+        )
+        if any_uv0
+        else None
+    )
+    all_uv1 = (
+        np.concatenate(
+            [
+                arr if arr is not None else np.zeros((n_sub, 2), dtype=np.float32)
+                for arr, n_sub in zip(uv1_parts, part_nv)
+            ],
+            axis=0,
+        )
+        if any_uv1
+        else None
+    )
+    all_col = (
+        np.concatenate(
+            [
+                arr if arr is not None else np.ones((n_sub, 4), dtype=np.float32)
+                for arr, n_sub in zip(col_parts, part_nv)
+            ],
+            axis=0,
+        )
+        if any_col
+        else None
+    )
+    all_nrm = (
+        np.concatenate(
+            [
+                arr if arr is not None else np.zeros((n_sub, 3), dtype=np.float32)
+                for arr, n_sub in zip(nrm_parts, part_nv)
+            ],
+            axis=0,
+        )
+        if any_nrm
+        else None
+    )
+
+    node = backend.create_mesh_node(
+        name=name,
+        positions=all_pos,
+        tris=all_tris,
+        uv0=all_uv0,
+        uv1=all_uv1,
+        colours=all_col,
+        normals=all_nrm,
+        smoothing_groups=all_sgs,
+        apply_explicit_normals=bool(import_explicit_normals),
+        import_as_editable_poly=bool(import_as_editable_poly),
+        face_mat_ids=all_mat_ids,
+        world_mat4=np.eye(4, dtype=np.float64),
+        parent=parent,
+    )
+    if layer_name:
+        backend.add_node_to_layer(layer_name, node)
+
+    combined_settings = copy.copy(parts[0]["settings"])
+    combined_settings.model_name = name[:31]
+    combined_settings.assigned_lod_name = layer_name or ""
+    metadata.write_mesh_settings(backend, node, combined_settings)
+
+    if any_weights and max_k > 0:
+        bidx_padded: list[np.ndarray] = []
+        bwgt_padded: list[np.ndarray] = []
+        for bi, bw, n_sub in weight_parts:
+            p_bi = np.zeros((n_sub, max_k), dtype=np.int32)
+            p_bw = np.zeros((n_sub, max_k), dtype=np.float32)
+            if bi is not None and bw is not None and n_sub > 0:
+                cols = bi.shape[1]
+                p_bi[:, :cols] = bi
+                p_bw[:, :cols] = bw
+            bidx_padded.append(p_bi)
+            bwgt_padded.append(p_bw)
+        all_bi = np.concatenate(bidx_padded, axis=0)
+        all_bw = np.concatenate(bwgt_padded, axis=0)
+        if skeleton_root is not None:
+            bound = skeleton.attach_mesh_to_skeleton(
+                backend,
+                node,
+                skeleton_root,
+                all_bi,
+                all_bw,
+            )
+            if not bound:
+                store_pending_weights(backend, node, all_bi, all_bw)
+        else:
+            store_pending_weights(backend, node, all_bi, all_bw)
+
+    return node

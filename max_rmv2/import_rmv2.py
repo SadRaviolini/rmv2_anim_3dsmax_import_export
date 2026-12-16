@@ -498,24 +498,39 @@ def _import_single_rmv2(
         weighted: list[tuple[rf.ClothSkeleton, Any]],
         ropes: list[tuple[rf.RopeGraph, Any]],
         role_counts: dict[str, int] | None = None,
+        piece_plan: dict[str, Any] | None = None,
+        shared_material: Any | None = None,
     ) -> None:
         material = model.material
         mesh_data = model.mesh
-        role = _S2_TREE_ROLE.get(int(material.material_id))
-        if material.model_name:
-            name = material.model_name
-        elif role:
-            dup = bool(role_counts and role_counts.get(role, 0) > 1)
-            name = f"{stem}_{role}_{mesh_index}" if dup else f"{stem}_{role}"
+        if piece_plan is not None and piece_plan.get("use_piece_naming"):
+            name = str(piece_plan["name"])
         else:
-            name = f"{stem}_mesh{mesh_index}"
-        if len(lods) > 1:
-            name = f"{name}_lod{lod_index}"
+            role = _S2_TREE_ROLE.get(int(material.material_id))
+            if material.model_name:
+                name = material.model_name
+            elif role:
+                dup = bool(role_counts and role_counts.get(role, 0) > 1)
+                name = f"{stem}_{role}_{mesh_index}" if dup else f"{stem}_{role}"
+            else:
+                name = f"{stem}_mesh{mesh_index}"
+            if len(lods) > 1:
+                name = f"{name}_lod{lod_index}"
 
         pivot_max = (
             np.array(math3d.game_to_max_v(material.pivot), dtype=np.float64) * scale
         )
         settings = _build_mesh_settings(model, material)
+        nf = len(mesh_data.indices) // 3
+        face_mat_ids = (
+            np.full((nf,), int(piece_plan["mat_id"]), dtype=np.int32)
+            if (
+                piece_plan is not None
+                and int(piece_plan.get("group_size", 1)) > 1
+                and nf > 0
+            )
+            else None
+        )
 
         cloth_skel = _cloth_skeleton(model)
         if cloth_skel is not None:
@@ -537,6 +552,7 @@ def _import_single_rmv2(
                 create_smoothing_groups=create_smoothing_groups,
                 import_explicit_normals=import_explicit_normals,
                 import_as_editable_poly=import_as_editable_poly,
+                face_mat_ids=face_mat_ids,
             )
             weighted.append((cloth_skel, c_skel_root))
         elif (rope := _rope_graph(model)) is not None:
@@ -592,6 +608,7 @@ def _import_single_rmv2(
                 create_smoothing_groups=create_smoothing_groups,
                 import_explicit_normals=import_explicit_normals,
                 import_as_editable_poly=import_as_editable_poly,
+                face_mat_ids=face_mat_ids,
             )
             if model.material.material_id == rf.MAT_CLOTH:
                 cloths.append((model, node))
@@ -610,21 +627,24 @@ def _import_single_rmv2(
         _store_collider(backend, node, material, scale, pivot_max)
 
         if opts.get("build_materials", True):
-            mat_textures = [
-                (int(t), p) for t, p in getattr(material, "textures", [])
-            ]
-            preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
-                material.material_id, mat_textures, settings.alpha_mode
-            )
-            pbr = rmv2_materials.build_material(
-                backend=backend,
-                name=name,
-                textures=preview_tex,
-                alpha_mode=preview_alpha,
-                texture_root=str(opts.get("texture_root", "")),
-                fallback_dir=os.path.dirname(filepath),
-            )
-            backend.assign_material(node, pbr)
+            if shared_material is not None:
+                backend.assign_material(node, shared_material)
+            else:
+                mat_textures = [
+                    (int(t), p) for t, p in getattr(material, "textures", [])
+                ]
+                preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
+                    material.material_id, mat_textures, settings.alpha_mode
+                )
+                pbr = rmv2_materials.build_material(
+                    backend=backend,
+                    name=name,
+                    textures=preview_tex,
+                    alpha_mode=preview_alpha,
+                    texture_root=str(opts.get("texture_root", "")),
+                    fallback_dir=os.path.dirname(filepath),
+                )
+                backend.assign_material(node, pbr)
 
         lod_nodes.append(node)
         created_nodes.append(node)
@@ -661,6 +681,12 @@ def _import_single_rmv2(
         weighted: list[tuple[rf.ClothSkeleton, Any]] = []
         ropes: list[tuple[rf.RopeGraph, Any]] = []
         role_counts = _lod_role_counts(lod.models)
+        raw_names = [
+            (getattr(m.material, "model_name", "") or "").strip() for m in lod.models
+        ]
+        piece_plans = scene_layout.plan_building_piece_lod(
+            raw_names, stem, lod_index=lod_index, lod_count=len(lods)
+        )
 
         if combine_lods:
             combinable_entries = [
@@ -678,7 +704,7 @@ def _import_single_rmv2(
                 if idx not in combinable_idx_set
             ]
 
-            combined_name = f"{stem}_lod{lod_index + 1:02d}"
+            combined_name = scene_layout.combined_lod_name(stem, lod_index, len(lods))
             if combinable_entries:
                 parts: list[tuple[rf.RmvMeshData, np.ndarray, metadata.MeshSettings, int]] = []
                 sub_specs: list[tuple[int, str, list[tuple[int, str]], str]] = []
@@ -690,8 +716,11 @@ def _import_single_rmv2(
                         * scale
                     )
                     settings = _build_mesh_settings(model, material)
+                    orig_plan = piece_plans[_orig_idx]
                     role = _S2_TREE_ROLE.get(int(material.material_id))
-                    if (material.model_name or "").strip():
+                    if orig_plan is not None and orig_plan["use_piece_naming"]:
+                        sub_name = str(orig_plan["name"])
+                    elif (material.model_name or "").strip():
                         sub_name = material.model_name.strip()
                     elif role:
                         sub_name = (
@@ -771,9 +800,65 @@ def _import_single_rmv2(
                     weighted=weighted,
                     ropes=ropes,
                     role_counts=role_counts,
+                    piece_plan=piece_plans[mesh_index],
                 )
         else:
+            shared_mats: dict[str, Any] = {}
+            if opts.get("build_materials", True):
+                grouped_models: dict[
+                    str, list[tuple[int, rf.RmvModel, dict[str, Any]]]
+                ] = {}
+                for mesh_index, model in enumerate(lod.models):
+                    plan = piece_plans[mesh_index]
+                    if (
+                        plan is None
+                        or int(plan["group_size"]) <= 1
+                        or _cloth_skeleton(model) is not None
+                        or _rope_graph(model) is not None
+                        or model.mesh.vertex_count <= 0
+                    ):
+                        continue
+                    grouped_models.setdefault(plan["group_key"], []).append(
+                        (mesh_index, model, plan)
+                    )
+                for group_key, members in grouped_models.items():
+                    if len(members) <= 1:
+                        continue
+                    sub_specs = []
+                    for _idx, grp_model, grp_plan in members:
+                        grp_mat = grp_model.material
+                        grp_settings = _build_mesh_settings(grp_model, grp_mat)
+                        grp_textures = [
+                            (int(t), p) for t, p in getattr(grp_mat, "textures", [])
+                        ]
+                        preview_tex, preview_alpha = (
+                            rmv2_materials.preview_textures_and_alpha(
+                                grp_mat.material_id,
+                                grp_textures,
+                                grp_settings.alpha_mode,
+                            )
+                        )
+                        sub_specs.append(
+                            (
+                                int(grp_plan["mat_id"]),
+                                str(grp_plan["name"]),
+                                preview_tex,
+                                preview_alpha,
+                            )
+                        )
+                    shared_mats[group_key] = rmv2_materials.build_multi_sub_material(
+                        backend=backend,
+                        name=str(members[0][2]["group_base_name"]),
+                        sub_specs=sub_specs,
+                        texture_root=str(opts.get("texture_root", "")),
+                        fallback_dir=os.path.dirname(filepath),
+                    )
+
             for mesh_index, model in enumerate(lod.models):
+                plan = piece_plans[mesh_index]
+                shared_mat = (
+                    shared_mats.get(plan["group_key"]) if plan is not None else None
+                )
                 _import_individual_model(
                     lod_index,
                     mesh_index,
@@ -785,6 +870,8 @@ def _import_single_rmv2(
                     weighted=weighted,
                     ropes=ropes,
                     role_counts=role_counts,
+                    piece_plan=plan,
+                    shared_material=shared_mat,
                 )
 
         _bind_cloths(backend, cloths, weighted)

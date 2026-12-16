@@ -343,7 +343,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.btn_import_arm = QtWidgets.QPushButton("Import ARM / Rigid...", inner)
         _set_tip(
             self.btn_import_arm,
-            "Import .animatable_rigid_model or static .rigid_model (v0-v5).",
+            "Import one or multiple .animatable_rigid_model or static .rigid_model (v0-v5) files.",
         )
         self.btn_export_arm = QtWidgets.QPushButton("Export ARM / Rigid...", inner)
         _set_tip(
@@ -353,7 +353,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.btn_import_vmpf = QtWidgets.QPushButton("Import VMPF...", inner)
         _set_tip(
             self.btn_import_vmpf,
-            "Import Shogun 2 .variant_part_mesh unit part (skinned or rigid/named library).",
+            "Import one or multiple Shogun 2 .variant_part_mesh unit parts (skinned or rigid/named library).",
         )
         self.btn_export_vmpf = QtWidgets.QPushButton("Export VMPF...", inner)
         _set_tip(
@@ -363,7 +363,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.btn_import_vwm = QtWidgets.QPushButton("Import VWM...", inner)
         _set_tip(
             self.btn_import_vwm,
-            "Import Empire / Napoleon .variant_weighted_mesh (merges companion _lodN files and attachments).",
+            "Import one or multiple Empire / Napoleon .variant_weighted_mesh files (merges companion _lodN files and attachments).",
         )
         self.btn_export_vwm = QtWidgets.QPushButton("Export VWM...", inner)
         _set_tip(
@@ -373,7 +373,7 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.btn_import_rma = QtWidgets.QPushButton("Import RMA...", inner)
         _set_tip(
             self.btn_import_rma,
-            "Import .rigid_model_animation (ARM rigid pieces plus embedded headerless .anim skeleton/clip).",
+            "Import one or multiple .rigid_model_animation files (ARM rigid pieces plus embedded headerless .anim skeleton/clip).",
         )
         self.btn_export_rma = QtWidgets.QPushButton("Export RMA...", inner)
         _set_tip(
@@ -2071,18 +2071,33 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
+        paths = dlg.filepaths()
+        opts = dlg.get_options()
         try:
-            root, stats, warnings = import_arm.import_file(
-                self.backend, dlg.filepath(), dlg.get_options()
-            )
-            sel = [root] if root is not None else list(stats.get("nodes", []))
-            if sel:
-                self.backend.set_selection(sel)
-            self.refresh_from_selection()
-            self._append_log(
-                f"Imported {stats['container']} '{os.path.basename(dlg.filepath())}': "
-                f"{stats['meshes']} meshes, {stats['triangles']} tris."
-            )
+            if len(paths) > 1:
+                roots, stats, warnings = import_arm.import_files(
+                    self.backend, paths, opts
+                )
+                sel = roots if roots else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['files']} ARM/Rigid files: "
+                    f"{stats['meshes']} meshes, {stats['triangles']} tris."
+                )
+            else:
+                root, stats, warnings = import_arm.import_file(
+                    self.backend, dlg.filepath(), opts
+                )
+                sel = [root] if root is not None else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['container']} '{os.path.basename(dlg.filepath())}': "
+                    f"{stats['meshes']} meshes, {stats['triangles']} tris."
+                )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
         except (import_arm.ArmImportError, OSError, ValueError, RuntimeError) as exc:
@@ -2109,18 +2124,33 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         dlg = ImportVmpfDialog(self, **self._dialog_defaults())
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
+        paths = dlg.filepaths()
+        opts = dlg.get_options()
         try:
-            root, stats, warnings = import_vmpf.import_file(
-                self.backend, dlg.filepath(), dlg.get_options()
-            )
-            sel = [root] if root is not None else list(stats.get("nodes", []))
-            if sel:
-                self.backend.set_selection(sel)
-            self.refresh_from_selection()
-            self._append_log(
-                f"Imported VMPF '{os.path.basename(dlg.filepath())}': "
-                f"{stats['meshes']} parts, {stats['triangles']} tris."
-            )
+            if len(paths) > 1:
+                roots, stats, warnings = import_vmpf.import_files(
+                    self.backend, paths, opts
+                )
+                sel = roots if roots else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['files']} VMPF files: "
+                    f"{stats['meshes']} parts, {stats['triangles']} tris."
+                )
+            else:
+                root, stats, warnings = import_vmpf.import_file(
+                    self.backend, dlg.filepath(), opts
+                )
+                sel = [root] if root is not None else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported VMPF '{os.path.basename(dlg.filepath())}': "
+                    f"{stats['meshes']} parts, {stats['triangles']} tris."
+                )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
         except (import_vmpf.VmpfImportError, OSError, ValueError, RuntimeError) as exc:
@@ -2151,18 +2181,33 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
+        paths = dlg.filepaths()
+        opts = dlg.get_options()
         try:
-            root, stats, warnings = import_vwm.import_file(
-                self.backend, dlg.filepath(), dlg.get_options()
-            )
-            sel = [root] if root is not None else list(stats.get("nodes", []))
-            if sel:
-                self.backend.set_selection(sel)
-            self.refresh_from_selection()
-            self._append_log(
-                f"Imported VWM '{os.path.basename(dlg.filepath())}': "
-                f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
-            )
+            if len(paths) > 1:
+                roots, stats, warnings = import_vwm.import_files(
+                    self.backend, paths, opts
+                )
+                sel = roots if roots else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['files']} VWM unit(s): "
+                    f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+                )
+            else:
+                root, stats, warnings = import_vwm.import_file(
+                    self.backend, dlg.filepath(), opts
+                )
+                sel = [root] if root is not None else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported VWM '{os.path.basename(dlg.filepath())}': "
+                    f"{stats['lods']} LODs, {stats['meshes']} meshes, {stats['triangles']} tris."
+                )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
         except (import_vwm.VwmImportError, OSError, ValueError, RuntimeError) as exc:
@@ -2193,18 +2238,33 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         )
         if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
+        paths = dlg.filepaths()
+        opts = dlg.get_options()
         try:
-            root, stats, warnings = import_rma.import_file(
-                self.backend, dlg.filepath(), dlg.get_options()
-            )
-            sel = [root] if root is not None else list(stats.get("nodes", []))
-            if sel:
-                self.backend.set_selection(sel)
-            self.refresh_from_selection()
-            self._append_log(
-                f"Imported RMA '{os.path.basename(dlg.filepath())}': "
-                f"{stats['meshes']} meshes, {stats['bones']} bones, {stats['frames']} frames."
-            )
+            if len(paths) > 1:
+                roots, stats, warnings = import_rma.import_files(
+                    self.backend, paths, opts
+                )
+                sel = roots if roots else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['files']} RMA files: "
+                    f"{stats['meshes']} meshes, {stats['bones']} bones, {stats['frames']} max frames."
+                )
+            else:
+                root, stats, warnings = import_rma.import_file(
+                    self.backend, dlg.filepath(), opts
+                )
+                sel = [root] if root is not None else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported RMA '{os.path.basename(dlg.filepath())}': "
+                    f"{stats['meshes']} meshes, {stats['bones']} bones, {stats['frames']} frames."
+                )
             for w in warnings:
                 self._append_log(f"  [warn] {w}")
         except (import_rma.RmaImportError, OSError, ValueError, RuntimeError) as exc:

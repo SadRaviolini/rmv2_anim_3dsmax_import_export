@@ -146,12 +146,14 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "create_helpers": (
         "Create Root and LOD Dummy helper objects and per-LOD layers. Disable to import "
         "only meshes/polys directly onto the active layer (or into separate per-file layers "
-        "when importing multiple RMV2 files)."
+        "when importing multiple files)."
     ),
     "combine_lod_subobjects": (
         "When Helper hierarchy creation is disabled, combine all subobjects of each LOD into "
         "one Editable Mesh / Editable Poly named '<filename>_lod01', '<filename>_lod02', ... "
-        "with unique Material IDs per element and a Multi/Sub-Object material."
+        "with ascending Material IDs per element and a Multi/Sub-Object material. Multi-part "
+        "building pieces (e.g. piece01a, piece01b) always receive ascending Material IDs and "
+        "a shared Multi/Sub-Object material even when imported as separate objects."
     ),
     "high_precision": "Encode UV coordinates and weighted normals at higher float precision on export (RMV2 v6+).",
     "auto_lods": "Automatically decimate LOD0 into coarse LOD levels during export using the Model Root's LOD rules.",

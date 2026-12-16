@@ -52,12 +52,13 @@ Total War binary formats store positions and animation translations in **metres*
 
 ---
 
-## Import Workflow, Persistent Dialogs, Helpers & Multi-File RMV2
+## Import Workflow, Persistent Dialogs, Helpers & Multi-File Import
 
 - **Persistent Import Settings**: All import dialogs (`RMV2`, `Anim`, `ARM`/`RIGID`, `VMPF`, `VWM`, `RMA`) automatically remember their last-used checkbox, dropdown, scale, directory, and texture root options across close/reopen and 3ds Max restarts via `QSettings`.
-- **Disable Helper Hierarchy Objects**: Uncheck **Create Helper hierarchy objects (Root / LOD Dummies)** on any mesh import dialog to skip creating Dummy helpers and per-LOD layers—meshes/polys are imported directly onto the **currently active layer** (with coarser LOD nodes hidden instead of layers).
-- **Combine LOD Subobjects (`_lod0X` + Multi/Sub-Object Material)**: When Helper creation is disabled in the RMV2 importer, enable **Combine LOD subobjects into one mesh/poly per LOD** to merge each LOD's subobjects into a single `Editable_Mesh` or `Editable_Poly` named `<SourceFileStem>_lod01`, `<SourceFileStem>_lod02`, ... (1-based) with unique per-element 1-based **Material IDs** and an assigned **Multi/Sub-Object** (`Multimaterial`) material when material creation is enabled.
-- **Multi-File RMV2 Import**: Select multiple `.rigid_model_v2` files at once (separated by `;` or multi-selected in Browse) to import every file onto its own separate layer (nesting per-LOD sub-layers underneath when Helper hierarchy creation is enabled).
+- **Disable Helper Hierarchy Objects**: Uncheck **Create Helper hierarchy objects (Root / LOD Dummies)** on any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, `RMA`) to skip creating Dummy helpers and per-LOD layers—meshes/polys are imported directly onto the **currently active layer** (with coarser LOD nodes hidden instead of layers).
+- **Combine LOD Subobjects (`_lod0X` + Multi/Sub-Object Material)**: When Helper creation is disabled in the `RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA` importers, enable **Combine LOD subobjects into one mesh/poly per LOD** to merge each LOD's subobjects into a single `Editable_Mesh` or `Editable_Poly` named `<SourceFileStem>_lod01`, `<SourceFileStem>_lod02`, ... (1-based) with ascending per-element 1-based **Material IDs** and an assigned **Multi/Sub-Object** (`Multimaterial`) material when material creation is enabled.
+- **Building Piece Letter Naming & Multi/Sub-Object Materials (`RMV2` / `RMV1` / `ARM` / `RMA`)**: When multiple building subobjects share a piece and destruction level within the same LOD (e.g. `_piece01_destruct01_lod01_0`, `_piece01_destruct01_lod01_1`, ... or multiple `piece01_destruct01` submeshes in a single LOD), each piece is automatically renamed with an alphabetic suffix (`piece01a`, `piece01b`, `piece01c`, ...), assigned ascending 1-based face **Material IDs** (`1`, `2`, `3`, ...), and linked to a shared **Multi/Sub-Object** material—even when **Combine LOD subobjects** is disabled and pieces remain separate scene nodes.
+- **Multi-File Import Across Formats**: Select multiple files at once (separated by `;` or multi-selected in Browse) in `RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA` import dialogs to import every model onto its own separate layer (nesting per-LOD sub-layers underneath when Helper hierarchy creation is enabled).
 
 ---
 

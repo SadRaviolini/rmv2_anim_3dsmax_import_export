@@ -263,3 +263,157 @@ def show_only_first(backend: MaxSceneBackend, nodes: list[Any]) -> None:
         for idx, node in enumerate(group):
             backend.set_node_hidden(node, idx > 0)
 
+
+_BUILDING_PIECE_RE = re.compile(
+    r"^(?P<prefix>.*?(?:^|_))(?P<piece>piece\d+)(?P<letter>[a-z])?"
+    r"(?P<rest>(?:_destruct\d+)(?:_[a-z]+)*(?:_lod\d+)?|_lod\d+)?"
+    r"(?:_(?:mesh)?(?P<subidx>\d+))?$",
+    re.IGNORECASE,
+)
+_HAS_LOD_RE = re.compile(r"_lod\d+", re.IGNORECASE)
+_GENERIC_SUBMESH_RE = re.compile(
+    r"^(?:mesh|submesh|object|part|group)[_\s-]?\d*$", re.IGNORECASE
+)
+
+
+def index_to_piece_letter(index: int) -> str:
+    """Convert 0-based subobject index into bijective lowercase letters (`0->'a'`, `25->'z'`, `26->'aa'`)."""
+    n = int(index)
+    if n < 0:
+        raise ValueError(f"Piece letter index must be non-negative, got {index}")
+    chars: list[str] = []
+    while True:
+        n, rem = divmod(n, 26)
+        chars.append(chr(ord("a") + rem))
+        if n == 0:
+            break
+        n -= 1
+    return "".join(reversed(chars))
+
+
+def parse_building_piece_name(name: str) -> dict[str, str] | None:
+    """Parse Total War building piece naming (`...pieceNN[a][_destructMM][_lodXX][_N]`), or None."""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return None
+    m = _BUILDING_PIECE_RE.match(cleaned)
+    if m is None:
+        return None
+    prefix = m.group("prefix") or ""
+    piece = m.group("piece") or ""
+    letter = (m.group("letter") or "").lower()
+    rest = m.group("rest") or ""
+    subidx = m.group("subidx") or ""
+    base_name = f"{prefix}{piece}{rest}"
+    return {
+        "prefix": prefix,
+        "piece": piece,
+        "letter": letter,
+        "rest": rest,
+        "subidx": subidx,
+        "base_name": base_name,
+        "group_key": base_name.lower(),
+    }
+
+
+def plan_building_piece_lod(
+    raw_names: list[str],
+    stem: str,
+    *,
+    lod_index: int = 0,
+    lod_count: int = 1,
+) -> list[dict[str, Any] | None]:
+    """Plan piece-letter names and 1-based Material IDs for building piece subobjects in one LOD."""
+    result: list[dict[str, Any] | None] = [None] * len(raw_names)
+    stem_info = parse_building_piece_name(stem)
+    entries: list[dict[str, Any] | None] = [None] * len(raw_names)
+    groups: dict[str, list[int]] = {}
+
+    for i, raw in enumerate(raw_names):
+        cleaned = str(raw or "").strip()
+        info = parse_building_piece_name(cleaned) if cleaned else None
+        if info is not None:
+            use_piece_naming = True
+        elif stem_info is not None:
+            info = stem_info
+            is_truncated_stem = (
+                bool(cleaned)
+                and len(cleaned) >= 16
+                and stem.lower().startswith(cleaned.lower())
+            )
+            use_piece_naming = (
+                (not cleaned)
+                or bool(_GENERIC_SUBMESH_RE.match(cleaned))
+                or is_truncated_stem
+            )
+        else:
+            continue
+
+        effective_rest = (
+            f"{info['rest']}_lod{lod_index + 1:02d}"
+            if lod_count > 1 and not _HAS_LOD_RE.search(info["rest"])
+            else info["rest"]
+        )
+        group_base_name = f"{info['prefix']}{info['piece']}{effective_rest}"
+        group_key = group_base_name.lower()
+        entries[i] = {
+            "info": info,
+            "use_piece_naming": use_piece_naming,
+            "effective_rest": effective_rest,
+            "group_base_name": group_base_name,
+            "group_key": group_key,
+        }
+        groups.setdefault(group_key, []).append(i)
+
+    for group_key, member_indices in groups.items():
+        group_size = len(member_indices)
+        naming_members = [
+            entries[idx]
+            for idx in member_indices
+            if entries[idx] is not None and entries[idx]["use_piece_naming"]
+        ]
+        letters = [m["info"]["letter"] for m in naming_members if m is not None]
+        existing_letters_distinct = (
+            bool(letters)
+            and all(bool(lt) for lt in letters)
+            and len(set(letters)) == len(letters)
+        )
+        for pos, idx in enumerate(member_indices):
+            entry = entries[idx]
+            assert entry is not None
+            info = entry["info"]
+            mat_id = pos + 1
+            if entry["use_piece_naming"]:
+                if group_size > 1:
+                    letter = (
+                        info["letter"]
+                        if existing_letters_distinct
+                        else index_to_piece_letter(pos)
+                    )
+                else:
+                    letter = info["letter"]
+                resolved_name = (
+                    f"{info['prefix']}{info['piece']}{letter}{entry['effective_rest']}"
+                )
+            else:
+                resolved_name = str(raw_names[idx]).strip()
+                if lod_count > 1 and not _HAS_LOD_RE.search(resolved_name):
+                    resolved_name = f"{resolved_name}_lod{lod_index + 1:02d}"
+
+            result[idx] = {
+                "name": resolved_name,
+                "use_piece_naming": entry["use_piece_naming"],
+                "mat_id": mat_id,
+                "group_key": group_key,
+                "group_base_name": entry["group_base_name"],
+                "group_size": group_size,
+            }
+
+    return result
+
+
+def combined_lod_name(stem: str, lod_index: int = 0, lod_count: int = 1) -> str:
+    """Return combined per-LOD mesh name (`<stem>_lod01`, avoiding duplicate suffix on single-LOD `_lodNN` files)."""
+    if lod_count == 1 and LOD_SUFFIX.search(stem):
+        return stem
+    return f"{stem}_lod{lod_index + 1:02d}"

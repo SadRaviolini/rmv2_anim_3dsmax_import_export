@@ -251,6 +251,7 @@ class _BaseIoDialog(QtWidgets.QDialog):
     path_edit: QtWidgets.QLineEdit
     button_box: QtWidgets.QDialogButtonBox
     _settings_group: str = ""
+    _multi_file: bool = False
 
     def __init__(
         self,
@@ -336,10 +337,15 @@ class _BaseIoDialog(QtWidgets.QDialog):
         return True
 
     def filepath(self) -> str:
+        if self._multi_file:
+            paths = self.filepaths()
+            return paths[0] if paths else ""
         return self.path_edit.text().strip()
 
     def filepaths(self) -> list[str]:
-        p = self.filepath()
+        if self._multi_file:
+            return parse_multi_paths(self.path_edit.text())
+        p = self.path_edit.text().strip()
         return [p] if p else []
 
 
@@ -1036,6 +1042,7 @@ class ImportArmDialog(_BaseIoDialog):
     """Options dialog for importing `.animatable_rigid_model` / `.rigid_model`."""
 
     _settings_group = "dialogs/ImportArm"
+    _multi_file = True
 
     def __init__(
         self,
@@ -1055,16 +1062,22 @@ class ImportArmDialog(_BaseIoDialog):
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
+        path_tip = (
+            "Path to one or multiple ';'-separated .animatable_rigid_model or "
+            ".rigid_model files to import. Multi-file imports place each model onto its own layer."
+        )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
             "ARM / Rigid Model (*.animatable_rigid_model *.rigid_model);;All Files (*)",
             save=False,
             initial=initial_path,
-            edit_tip="Path to the .animatable_rigid_model or .rigid_model file to import.",
+            edit_tip=path_tip,
+            browse_tip="Select one or multiple .animatable_rigid_model or .rigid_model files to import.",
+            multi=True,
             get_start_dir=self._get_last_dir,
             on_picked=self._record_picked_path,
         )
-        _add_row(form, "ARM / Rigid File:", path_row, "Path to the ARM or Rigid Model file.")
+        _add_row(form, "ARM / Rigid File(s):", path_row, path_tip)
 
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
@@ -1104,6 +1117,16 @@ class ImportArmDialog(_BaseIoDialog):
         _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
         form.addRow("", self.create_helpers_check)
 
+        self.combine_lod_subobjects_check = QtWidgets.QCheckBox(
+            "Combine LOD subobjects into one mesh/poly per LOD", self
+        )
+        self.combine_lod_subobjects_check.setChecked(False)
+        _set_tip(
+            self.combine_lod_subobjects_check,
+            metadata.FIELD_TOOLTIPS["combine_lod_subobjects"],
+        )
+        form.addRow("", self.combine_lod_subobjects_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1114,11 +1137,20 @@ class ImportArmDialog(_BaseIoDialog):
         )
         form.addRow("", self.import_as_editable_poly_check)
 
+        self.create_helpers_check.toggled.connect(self._sync_helper_dependent_controls)
+
         layout.addLayout(form)
         self._add_ok_cancel(
-            layout, "Missing File", "Select an .animatable_rigid_model or .rigid_model file."
+            layout,
+            "Missing File",
+            "Select one or more .animatable_rigid_model or .rigid_model files.",
         )
         self._restore_dialog_settings()
+        self._sync_helper_dependent_controls()
+
+    def _sync_helper_dependent_controls(self) -> None:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        self.combine_lod_subobjects_check.setEnabled(not helpers_on)
 
     def _restore_dialog_settings(self) -> None:
         super()._restore_dialog_settings()
@@ -1146,6 +1178,10 @@ class ImportArmDialog(_BaseIoDialog):
         if qs.contains(self._settings_key("create_helpers")):
             self.create_helpers_check.setChecked(
                 _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("combine_lod_subobjects")):
+            self.combine_lod_subobjects_check.setChecked(
+                _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
             )
         if qs.contains(self._settings_key("import_as_editable_poly")):
             self.import_as_editable_poly_check.setChecked(
@@ -1178,19 +1214,26 @@ class ImportArmDialog(_BaseIoDialog):
             bool(self.create_helpers_check.isChecked()),
         )
         qs.setValue(
+            self._settings_key("combine_lod_subobjects"),
+            bool(self.combine_lod_subobjects_check.isChecked()),
+        )
+        qs.setValue(
             self._settings_key("import_as_editable_poly"),
             bool(self.import_as_editable_poly_check.isChecked()),
         )
         super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
+        helpers_on = bool(self.create_helpers_check.isChecked())
         return {
             "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
             "global_scale": float(self.scale_spin.value()),
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
-            "create_helpers": bool(self.create_helpers_check.isChecked()),
+            "create_helpers": helpers_on,
+            "combine_lod_subobjects": (not helpers_on)
+            and bool(self.combine_lod_subobjects_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -1282,6 +1325,7 @@ class ImportVmpfDialog(_BaseIoDialog):
     """Options dialog for importing Shogun 2 `.variant_part_mesh` files."""
 
     _settings_group = "dialogs/ImportVmpf"
+    _multi_file = True
 
     def __init__(
         self,
@@ -1300,16 +1344,22 @@ class ImportVmpfDialog(_BaseIoDialog):
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
+        path_tip = (
+            "Path to one or multiple ';'-separated Shogun 2 .variant_part_mesh files to "
+            "import. Multi-file imports place each model onto its own layer."
+        )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
             "Variant Part Mesh (*.variant_part_mesh);;All Files (*)",
             save=False,
             initial=initial_path,
-            edit_tip="Path to the Shogun 2 .variant_part_mesh file.",
+            edit_tip=path_tip,
+            browse_tip="Select one or multiple .variant_part_mesh files to import.",
+            multi=True,
             get_start_dir=self._get_last_dir,
             on_picked=self._record_picked_path,
         )
-        _add_row(form, "VMPF File:", path_row, "Path to the .variant_part_mesh file to import.")
+        _add_row(form, "VMPF File(s):", path_row, path_tip)
 
         skel_row, self.skeleton_path_edit, self.skeleton_browse_btn = _make_path_row(
             self,
@@ -1339,6 +1389,16 @@ class ImportVmpfDialog(_BaseIoDialog):
         _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
         form.addRow("", self.create_helpers_check)
 
+        self.combine_lod_subobjects_check = QtWidgets.QCheckBox(
+            "Combine LOD subobjects into one mesh/poly per LOD", self
+        )
+        self.combine_lod_subobjects_check.setChecked(False)
+        _set_tip(
+            self.combine_lod_subobjects_check,
+            metadata.FIELD_TOOLTIPS["combine_lod_subobjects"],
+        )
+        form.addRow("", self.combine_lod_subobjects_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1348,6 +1408,8 @@ class ImportVmpfDialog(_BaseIoDialog):
             metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
         )
         form.addRow("", self.import_as_editable_poly_check)
+
+        self.create_helpers_check.toggled.connect(self._sync_helper_dependent_controls)
 
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
@@ -1359,9 +1421,14 @@ class ImportVmpfDialog(_BaseIoDialog):
 
         layout.addLayout(form)
         self._add_ok_cancel(
-            layout, "Missing File", "Select a .variant_part_mesh file to import."
+            layout, "Missing File", "Select one or more .variant_part_mesh files to import."
         )
         self._restore_dialog_settings()
+        self._sync_helper_dependent_controls()
+
+    def _sync_helper_dependent_controls(self) -> None:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        self.combine_lod_subobjects_check.setEnabled(not helpers_on)
 
     def _restore_dialog_settings(self) -> None:
         super()._restore_dialog_settings()
@@ -1379,6 +1446,10 @@ class ImportVmpfDialog(_BaseIoDialog):
         if qs.contains(self._settings_key("create_helpers")):
             self.create_helpers_check.setChecked(
                 _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("combine_lod_subobjects")):
+            self.combine_lod_subobjects_check.setChecked(
+                _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
             )
         if qs.contains(self._settings_key("import_as_editable_poly")):
             self.import_as_editable_poly_check.setChecked(
@@ -1408,6 +1479,10 @@ class ImportVmpfDialog(_BaseIoDialog):
             bool(self.create_helpers_check.isChecked()),
         )
         qs.setValue(
+            self._settings_key("combine_lod_subobjects"),
+            bool(self.combine_lod_subobjects_check.isChecked()),
+        )
+        qs.setValue(
             self._settings_key("import_as_editable_poly"),
             bool(self.import_as_editable_poly_check.isChecked()),
         )
@@ -1419,10 +1494,13 @@ class ImportVmpfDialog(_BaseIoDialog):
         super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
+        helpers_on = bool(self.create_helpers_check.isChecked())
         return {
             "skeleton_path": self.skeleton_path_edit.text().strip(),
             "attach_skeleton": bool(self.attach_skeleton_check.isChecked()),
-            "create_helpers": bool(self.create_helpers_check.isChecked()),
+            "create_helpers": helpers_on,
+            "combine_lod_subobjects": (not helpers_on)
+            and bool(self.combine_lod_subobjects_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -1534,6 +1612,7 @@ class ImportVwmDialog(_BaseIoDialog):
     """Options dialog for importing `.variant_weighted_mesh` files."""
 
     _settings_group = "dialogs/ImportVwm"
+    _multi_file = True
 
     def __init__(
         self,
@@ -1553,16 +1632,22 @@ class ImportVwmDialog(_BaseIoDialog):
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
+        path_tip = (
+            "Path to one or multiple ';'-separated Empire / Napoleon .variant_weighted_mesh "
+            "files to import. Multi-file imports place each model onto its own layer."
+        )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
             "Variant Weighted Mesh (*.variant_weighted_mesh);;All Files (*)",
             save=False,
             initial=initial_path,
-            edit_tip="Path to the Empire / Napoleon .variant_weighted_mesh file.",
+            edit_tip=path_tip,
+            browse_tip="Select one or multiple .variant_weighted_mesh files to import.",
+            multi=True,
             get_start_dir=self._get_last_dir,
             on_picked=self._record_picked_path,
         )
-        _add_row(form, "VWM File:", path_row, "Path to the .variant_weighted_mesh file.")
+        _add_row(form, "VWM File(s):", path_row, path_tip)
 
         self.lods_combo = QtWidgets.QComboBox(self)
         _populate_combo(
@@ -1618,6 +1703,16 @@ class ImportVwmDialog(_BaseIoDialog):
         _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
         form.addRow("", self.create_helpers_check)
 
+        self.combine_lod_subobjects_check = QtWidgets.QCheckBox(
+            "Combine LOD subobjects into one mesh/poly per LOD", self
+        )
+        self.combine_lod_subobjects_check.setChecked(False)
+        _set_tip(
+            self.combine_lod_subobjects_check,
+            metadata.FIELD_TOOLTIPS["combine_lod_subobjects"],
+        )
+        form.addRow("", self.combine_lod_subobjects_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1627,6 +1722,8 @@ class ImportVwmDialog(_BaseIoDialog):
             metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
         )
         form.addRow("", self.import_as_editable_poly_check)
+
+        self.create_helpers_check.toggled.connect(self._sync_helper_dependent_controls)
 
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
@@ -1638,9 +1735,14 @@ class ImportVwmDialog(_BaseIoDialog):
 
         layout.addLayout(form)
         self._add_ok_cancel(
-            layout, "Missing File", "Select a .variant_weighted_mesh file to import."
+            layout, "Missing File", "Select one or more .variant_weighted_mesh files to import."
         )
         self._restore_dialog_settings()
+        self._sync_helper_dependent_controls()
+
+    def _sync_helper_dependent_controls(self) -> None:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        self.combine_lod_subobjects_check.setEnabled(not helpers_on)
 
     def _restore_dialog_settings(self) -> None:
         super()._restore_dialog_settings()
@@ -1673,6 +1775,10 @@ class ImportVwmDialog(_BaseIoDialog):
         if qs.contains(self._settings_key("create_helpers")):
             self.create_helpers_check.setChecked(
                 _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("combine_lod_subobjects")):
+            self.combine_lod_subobjects_check.setChecked(
+                _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
             )
         if qs.contains(self._settings_key("import_as_editable_poly")):
             self.import_as_editable_poly_check.setChecked(
@@ -1714,6 +1820,10 @@ class ImportVwmDialog(_BaseIoDialog):
             bool(self.create_helpers_check.isChecked()),
         )
         qs.setValue(
+            self._settings_key("combine_lod_subobjects"),
+            bool(self.combine_lod_subobjects_check.isChecked()),
+        )
+        qs.setValue(
             self._settings_key("import_as_editable_poly"),
             bool(self.import_as_editable_poly_check.isChecked()),
         )
@@ -1725,13 +1835,16 @@ class ImportVwmDialog(_BaseIoDialog):
         super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
+        helpers_on = bool(self.create_helpers_check.isChecked())
         return {
             "import_lods": self.lods_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
             "skeleton_path": self.skeleton_path_edit.text().strip(),
             "hide_variants": bool(self.hide_variants_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
-            "create_helpers": bool(self.create_helpers_check.isChecked()),
+            "create_helpers": helpers_on,
+            "combine_lod_subobjects": (not helpers_on)
+            and bool(self.combine_lod_subobjects_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -1812,6 +1925,7 @@ class ImportRmaDialog(_BaseIoDialog):
     """Options dialog for importing `.rigid_model_animation` files."""
 
     _settings_group = "dialogs/ImportRma"
+    _multi_file = True
 
     def __init__(
         self,
@@ -1831,16 +1945,22 @@ class ImportRmaDialog(_BaseIoDialog):
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
 
+        path_tip = (
+            "Path to one or multiple ';'-separated .rigid_model_animation files to import. "
+            "Multi-file imports place each model onto its own layer."
+        )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,
             "Rigid Model Animation (*.rigid_model_animation);;All Files (*)",
             save=False,
             initial=initial_path,
-            edit_tip="Path to the .rigid_model_animation file.",
+            edit_tip=path_tip,
+            browse_tip="Select one or multiple .rigid_model_animation files to import.",
+            multi=True,
             get_start_dir=self._get_last_dir,
             on_picked=self._record_picked_path,
         )
-        _add_row(form, "RMA File:", path_row, "Path to the .rigid_model_animation file to import.")
+        _add_row(form, "RMA File(s):", path_row, path_tip)
 
         self.import_skeleton_check = QtWidgets.QCheckBox(
             "Import embedded headerless .anim skeleton & animation clip", self
@@ -1872,6 +1992,16 @@ class ImportRmaDialog(_BaseIoDialog):
         _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
         form.addRow("", self.create_helpers_check)
 
+        self.combine_lod_subobjects_check = QtWidgets.QCheckBox(
+            "Combine LOD subobjects into one mesh/poly per LOD", self
+        )
+        self.combine_lod_subobjects_check.setChecked(False)
+        _set_tip(
+            self.combine_lod_subobjects_check,
+            metadata.FIELD_TOOLTIPS["combine_lod_subobjects"],
+        )
+        form.addRow("", self.combine_lod_subobjects_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1881,6 +2011,8 @@ class ImportRmaDialog(_BaseIoDialog):
             metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
         )
         form.addRow("", self.import_as_editable_poly_check)
+
+        self.create_helpers_check.toggled.connect(self._sync_helper_dependent_controls)
 
         self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
             form,
@@ -1892,9 +2024,14 @@ class ImportRmaDialog(_BaseIoDialog):
 
         layout.addLayout(form)
         self._add_ok_cancel(
-            layout, "Missing File", "Select a .rigid_model_animation file to import."
+            layout, "Missing File", "Select one or more .rigid_model_animation files to import."
         )
         self._restore_dialog_settings()
+        self._sync_helper_dependent_controls()
+
+    def _sync_helper_dependent_controls(self) -> None:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        self.combine_lod_subobjects_check.setEnabled(not helpers_on)
 
     def _restore_dialog_settings(self) -> None:
         super()._restore_dialog_settings()
@@ -1916,6 +2053,10 @@ class ImportRmaDialog(_BaseIoDialog):
         if qs.contains(self._settings_key("create_helpers")):
             self.create_helpers_check.setChecked(
                 _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("combine_lod_subobjects")):
+            self.combine_lod_subobjects_check.setChecked(
+                _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
             )
         if qs.contains(self._settings_key("import_as_editable_poly")):
             self.import_as_editable_poly_check.setChecked(
@@ -1949,6 +2090,10 @@ class ImportRmaDialog(_BaseIoDialog):
             bool(self.create_helpers_check.isChecked()),
         )
         qs.setValue(
+            self._settings_key("combine_lod_subobjects"),
+            bool(self.combine_lod_subobjects_check.isChecked()),
+        )
+        qs.setValue(
             self._settings_key("import_as_editable_poly"),
             bool(self.import_as_editable_poly_check.isChecked()),
         )
@@ -1960,11 +2105,14 @@ class ImportRmaDialog(_BaseIoDialog):
         super()._save_dialog_settings()
 
     def get_options(self) -> dict[str, Any]:
+        helpers_on = bool(self.create_helpers_check.isChecked())
         return {
             "import_skeleton": bool(self.import_skeleton_check.isChecked()),
             "build_materials": bool(self.build_materials_check.isChecked()),
             "texture_root": self.texture_root_edit.text().strip(),
-            "create_helpers": bool(self.create_helpers_check.isChecked()),
+            "create_helpers": helpers_on,
+            "combine_lod_subobjects": (not helpers_on)
+            and bool(self.combine_lod_subobjects_check.isChecked()),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
