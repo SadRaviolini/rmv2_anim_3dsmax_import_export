@@ -349,7 +349,7 @@ class _BaseIoDialog(QtWidgets.QDialog):
 
 
 class ImportRmv2Dialog(_BaseIoDialog):
-    """Options dialog for importing `.rigid_model_v2` (v1-v3, v5-v8) files."""
+    """Options dialog for importing `.rigid_model_v2` (v0-v3, v5-v8) files."""
 
     _settings_group = "dialogs/ImportRmv2"
 
@@ -372,8 +372,9 @@ class ImportRmv2Dialog(_BaseIoDialog):
         form = QtWidgets.QFormLayout()
 
         path_tip = (
-            "Path to one or multiple ';'-separated .rigid_model_v2 (v1-v3 or v5-v8) "
-            "files to import. Multi-file imports place each model onto its own layer."
+            "Path to one or multiple ';'-separated .rigid_model_v2 (v0-v3 Shogun 2 "
+            "models/grass or v5-v8) files to import. Multi-file imports place each model "
+            "onto its own layer."
         )
         path_row, self.path_edit, self.browse_btn = _make_path_row(
             self,

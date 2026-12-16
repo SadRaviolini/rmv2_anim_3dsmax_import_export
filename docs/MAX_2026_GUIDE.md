@@ -2,7 +2,7 @@
 
 A Python / PySide6 / NumPy plugin for Autodesk **3ds Max 2025 / 2026** that imports and exports Total War models, unit parts, and animations from **Empire** through **Warhammer III**:
 
-- **`.rigid_model_v2`**: versions `v1–v3` (Shogun 2 / Rome II 3D UI) and `v5–v8` (Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh)
+- **`.rigid_model_v2`**: versions `v0–v3` (Shogun 2 models & ground-clutter grass shader / Rome II 3D UI) and `v5–v8` (Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh)
 - **`.anim`**: versions `v0` (headerless Shogun 2 / Empire / Napoleon), `v1` (Shogun 2 / Empire / Napoleon), and `v4–v8` (Rome II through Warhammer III)
 - **`.animatable_rigid_model` & `.rigid_model`** (`v0–v5`): Empire, Napoleon, and Shogun 2 rigid props & jointed siege/ship assemblies
 - **`.variant_part_mesh`** (`v0, v2, v3`): Shogun 2 skinned unit parts, rigid LODs, and named prop libraries
@@ -27,6 +27,15 @@ Total War binary formats store positions and animation translations in **metres*
 - The smoothing-group solver welds coincident vertices across split UV seams and hard edges (independently of scene unit scale), separates hard creases and double-sided cards, assigns multi-bit masks on partial-crease slit islands, and falls back to geometric dihedral angles when a vertex format carries no normals (such as `VF_POSITION16`).
 - By default meshes import as `Editable_Mesh` (preserving both smoothing groups and explicit vertex normals verbatim). Enable **Import as Editable Poly** in any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA`) to convert imported meshes cleanly to `Editable_Poly` after baking smoothing groups and explicit normals.
 - When material creation is enabled, imported meshes and shader previews automatically create **Standard (Legacy)** (`Standardmaterial`) materials when the active 3ds Max renderer is **Scanline**, or `PhysicalMaterial` for Arnold and other renderers.
+
+---
+
+## Shogun 2 Grass Shader (`.rigid_model_v2`, `material_type = 3`, `v0–v3`)
+
+- **Full Roundtrip (`v0–v3`)**: Supports importing, editing, and exporting Total War: Shogun 2 ground-clutter grass meshes (`grass_low`, `grass_med`, `grass_hi`, `forest_low`, `forest_med`, `forest_hi`, `mud`, `sand`, or custom grass assets) with Material ID `shogun2_grass (3)` and Vertex Format `S2_GRASS` (`Shogun2_Grass`).
+- **28-Byte Binary Vertex Layout**: Preserves `half4` vertex positions (`w = 1.0`), full `float32` UV0 (`TEXCOORD0`), BGRA-swizzled lighting normals (`NORMAL0`), BGRA-swizzled per-triangle card face normals (`NORMAL1`, recomputed automatically in game space on export), and BGRA-swizzled vertex colours (`COLOR0`, with RGB albedo tint defaulting to white `(1, 1, 1)` on unpainted scratch meshes and **Vertex Alpha** channel `-2` controlling wind sway + specular intensity).
+- **Double-Sided Back-to-Back Cards**: Preserves unshared per-triangle corners (`index[k] == k`) and duplicate back-to-back winding required by Shogun 2's `CULL_BACK` grass shader.
+- **Seasonal Texture Stem Preview**: Resolves Shogun 2 grass base texture stems (such as `battleterrain/vegetation/climate/japan_deciduous/grass/grass`) to seasonal diffuse maps (`_su_diffuse`, `_sp_diffuse`, `_au_diffuse`, `_wi_diffuse`) in either **Texture Root Dir** or the imported `.rigid_model_v2` directory, with alpha cutout transparency enabled in viewport previews (and without loading `grass_normal.dds`).
 
 ---
 

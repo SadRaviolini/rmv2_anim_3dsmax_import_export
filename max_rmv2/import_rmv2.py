@@ -1,4 +1,4 @@
-"""Importer: .rigid_model_v2 (v1-v3, v5-v8) -> 3ds Max scene hierarchy, meshes, and materials."""
+"""Importer: .rigid_model_v2 (v0-v3, v5-v8) -> 3ds Max scene hierarchy, meshes, and materials."""
 
 from __future__ import annotations
 
@@ -549,12 +549,18 @@ def _import_single_rmv2(
             mat_textures = [
                 (int(t), p) for t, p in getattr(material, "textures", [])
             ]
+            preview_alpha = (
+                "TRANSPARENT"
+                if material.material_id == rf.MAT_S2_GRASS
+                else settings.alpha_mode
+            )
             pbr = rmv2_materials.build_material(
                 backend=backend,
                 name=name,
                 textures=mat_textures,
-                alpha_mode=settings.alpha_mode,
+                alpha_mode=preview_alpha,
                 texture_root=str(opts.get("texture_root", "")),
+                fallback_dir=os.path.dirname(filepath),
             )
             backend.assign_material(node, pbr)
 
@@ -626,7 +632,12 @@ def _import_single_rmv2(
                     mat_textures = [
                         (int(t), p) for t, p in getattr(material, "textures", [])
                     ]
-                    sub_specs.append((mat_id, sub_name, mat_textures, settings.alpha_mode))
+                    preview_alpha = (
+                        "TRANSPARENT"
+                        if material.material_id == rf.MAT_S2_GRASS
+                        else settings.alpha_mode
+                    )
+                    sub_specs.append((mat_id, sub_name, mat_textures, preview_alpha))
 
                 node = mesh_build.build_combined_mesh_node(
                     backend=backend,
@@ -667,6 +678,7 @@ def _import_single_rmv2(
                         name=combined_name,
                         sub_specs=sub_specs,
                         texture_root=str(opts.get("texture_root", "")),
+                        fallback_dir=os.path.dirname(filepath),
                     )
                     backend.assign_material(node, mat)
 
@@ -741,7 +753,7 @@ def import_file(
     filepath: str,
     options: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
-    """Import one `.rigid_model_v2` (v1-v3, v5-v8) file into 3ds Max.
+    """Import one `.rigid_model_v2` (v0-v3, v5-v8) file into 3ds Max.
 
     Returns `(root_node_or_None, stats, warnings)`.
     """

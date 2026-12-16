@@ -27,6 +27,7 @@ _ALL_RMV2_VERTEX_FORMATS: tuple[str, ...] = (
     "S2_STATIC",
     "S2_STATIC_FLOAT",
     "S2_BOW_WAVE",
+    "S2_GRASS",
 )
 
 _VMPF_VERTEX_FORMATS: tuple[str, ...] = (
@@ -44,6 +45,8 @@ def collection_caps(container: str, version: int) -> set[str]:
     v = int(version)
     if c == "RMV2":
         caps = {"lod_ladder", "lod_levels", "camera_distance", "auto_lods", "lod_overrides", "skeleton_name"}
+        if v == 0:
+            caps.discard("skeleton_name")
         if v >= 5:
             caps.add("attach_points")
         if v >= 7:

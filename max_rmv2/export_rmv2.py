@@ -1,4 +1,4 @@
-"""Exporter: 3ds Max scene hierarchy / selection -> .rigid_model_v2 (v1-v3, v5-v8)."""
+"""Exporter: 3ds Max scene hierarchy / selection -> .rigid_model_v2 (v0-v3, v5-v8)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ _SHOGUN2_WRITABLE_FORMATS = (
     rf.VF_S2_STATIC_FLOAT,
     rf.VF_S2_POSITION_UV,
     rf.VF_S2_BOW_WAVE,
+    rf.VF_S2_GRASS,
     rf.VF_VEGETATION,
 )
 
@@ -338,6 +339,12 @@ def _gather_weights(
     return indices, weights
 
 
+def _is_s2_grass_material(settings: metadata.MeshSettings) -> bool:
+    if settings.material_id == "shogun2_grass":
+        return True
+    return settings.material_id == "OTHER" and int(settings.material_id_raw) == rf.MAT_S2_GRASS
+
+
 def _resolve_vertex_format(
     settings: metadata.MeshSettings,
     has_weights: bool,
@@ -348,9 +355,19 @@ def _resolve_vertex_format(
 ) -> int:
     choice = format_override or settings.vertex_format
     if int(version) in rf.SHOGUN2_VERSIONS:
+        is_grass_mat = _is_s2_grass_material(settings)
         if choice == "AUTO":
-            return rf.VF_S2_STATIC_NO_UV2
-        fmt = metadata.VERTEX_FORMAT_TO_INT.get(choice, rf.VF_S2_STATIC_NO_UV2)
+            return rf.VF_S2_GRASS if is_grass_mat else rf.VF_S2_STATIC_NO_UV2
+        fmt = metadata.VERTEX_FORMAT_TO_INT.get(
+            choice, rf.VF_S2_GRASS if is_grass_mat else rf.VF_S2_STATIC_NO_UV2
+        )
+        if is_grass_mat and fmt != rf.VF_S2_GRASS:
+            if format_override is None:
+                warnings.append(
+                    f"{obj_name}: Shogun 2 Grass (material_type=3) requires the 28-byte "
+                    "Shogun2_Grass vertex format; exporting as S2_GRASS"
+                )
+            return rf.VF_S2_GRASS
         if fmt not in _SHOGUN2_WRITABLE_FORMATS:
             warnings.append(
                 f"{obj_name}: format {choice} is not supported in Shogun 2 RMV2 v{version}; "
@@ -381,20 +398,57 @@ def _shogun2_material_from_settings(
     version: int,
     extra: dict[str, Any],
     obj_name: str,
+    warnings: list[str] | None = None,
 ) -> rf.Shogun2Material:
-    mid = (
-        int(settings.material_id_raw)
-        if settings.material_id == "OTHER"
-        else (
-            21
-            if settings.material_id == "AUTO"
-            else rf.MATERIAL_IDS.get(settings.material_id, 21)
-        )
-    )
+    if settings.material_id == "OTHER":
+        mid = int(settings.material_id_raw)
+    elif settings.material_id == "AUTO":
+        mid = rf.MAT_S2_GRASS if fmt == rf.VF_S2_GRASS else 21
+    else:
+        mid = rf.MATERIAL_IDS.get(settings.material_id, 21)
+
+    if fmt == rf.VF_S2_GRASS and mid != rf.MAT_S2_GRASS:
+        if warnings is not None:
+            warnings.append(
+                f"{obj_name}: Shogun2_Grass vertex format requires material_type=3 "
+                f"(shogun2_grass); writing material_type=3 instead of {mid}"
+            )
+        mid = rf.MAT_S2_GRASS
+
     clean_name = utils.strip_numeric_suffix(obj_name)
     model_name = (settings.model_name or clean_name)[:31]
     shader_name = settings.shader_name or "rigid_default"
     tex_paths = [slot.path for slot in settings.textures]
+
+    if mid == rf.MAT_S2_GRASS:
+        expected_size = (
+            (rf._S2_STR32 + rf._S2_STR256) if version >= 2 else rf._S2_STR256
+        )
+        raw_hex = extra.get("s2_raw")
+        if raw_hex:
+            try:
+                raw_b = bytes.fromhex(str(raw_hex))
+                if len(raw_b) == expected_size:
+                    mat = rf.Shogun2Material.parse(raw_b, 0, mid, version, len(raw_b))
+                    mat.vertex_format = rf.VF_S2_GRASS
+                    if version >= 2:
+                        mat.shader_name = shader_name
+                    if mat.texture_paths:
+                        mat.texture_paths[0] = tex_paths[0] if tex_paths else ""
+                    return mat
+            except (ValueError, rf.RmvFormatError):
+                pass
+        mat = rf.Shogun2Material.build(
+            version=version,
+            material_id=rf.MAT_S2_GRASS,
+            shader_name=shader_name,
+            texture_paths=tuple(tex_paths),
+            bone_index=None,
+            texture_slots=1,
+        )
+        mat.vertex_format = rf.VF_S2_GRASS
+        return mat
+
     bone_idx = skeleton.resolve_matrix_index(backend, obj, settings)
 
     raw_hex = extra.get("s2_raw")
@@ -954,6 +1008,7 @@ def extract_mesh_arrays(
         uv0 = np.zeros((nl, 2), dtype=np.float32)
         if warnings is not None:
             warnings.append(f"{obj_name}: no UV map; exporting zero UVs")
+    has_colours = colours is not None
     if colours is None:
         colours = np.zeros((nl, 4), dtype=np.float32)
         colours[:, 3] = 1.0
@@ -1021,6 +1076,7 @@ def extract_mesh_arrays(
             else np.zeros((nl, 2), dtype=np.float32)
         ),
         "colours": colours,
+        "has_colours": has_colours,
     }
 
 
@@ -1198,6 +1254,59 @@ def _reference_bone_for_mesh(
     return skeleton.bone_nodes_by_index(backend, skel).get(matrix_idx)
 
 
+def _build_s2_grass_mesh(
+    extracted: dict[str, Any],
+    obj_name: str,
+) -> rf.RmvMeshData:
+    """Build unshared per-triangle Shogun 2 grass geometry (`VF_S2_GRASS`, 28B).
+
+    Each triangle emits 3 dedicated vertices (`index[k] == k`) so its own
+    geometric `NORMAL1` (face normal) stays exact without cross-triangle
+    welding. Unpainted meshes default `COLOR0` to white `(1, 1, 1, 1)` rather
+    than black because `rigidgrasscommon.hlsl` multiplies albedo by `COLOR0.rgb`.
+    """
+    tri_loops = np.asarray(extracted["tri_loops"], dtype=np.int32).reshape(-1, 3)
+    if not extracted["mirrored"]:
+        tri_loops = utils.reverse_winding(tri_loops)
+    flat_loops = tri_loops.ravel()
+    vcount = len(flat_loops)
+    if vcount > 65536:
+        raise ExportError(
+            f"{obj_name}: {vcount} Shogun 2 grass corner vertices exceeds "
+            "the 16-bit index limit (65536)"
+        )
+
+    src_vidx = extracted["loop_vidx"][flat_loops]
+    pos_g = np.asarray(extracted["positions_game"][src_vidx], dtype=np.float32)
+    normals_g = utils.normalize_rows(
+        np.asarray(extracted["normals_g"][flat_loops], dtype=np.float64),
+        fallback=(0.0, 1.0, 0.0),
+    ).astype(np.float32)
+    uv0_g = np.asarray(extracted["uv0_g"][flat_loops], dtype=np.float32)
+    if extracted.get("has_colours", True):
+        colours_g = np.clip(
+            np.asarray(extracted["colours"][flat_loops], dtype=np.float32), 0.0, 1.0
+        )
+    else:
+        colours_g = np.ones((vcount, 4), dtype=np.float32)
+
+    p_tri = pos_g.astype(np.float64).reshape(-1, 3, 3)
+    fn_tri = utils.normalize_rows(
+        np.cross(p_tri[:, 1] - p_tri[:, 0], p_tri[:, 2] - p_tri[:, 0]),
+        fallback=(0.0, 1.0, 0.0),
+    ).astype(np.float32)
+    face_normals_g = np.repeat(fn_tri, 3, axis=0)
+
+    mesh = rf.RmvMeshData.empty(vcount, 0)
+    mesh.positions = pos_g
+    mesh.normals = normals_g
+    mesh.uv0 = uv0_g
+    mesh.colours = colours_g
+    mesh.extras["face_normal"] = face_normals_g
+    mesh.indices = np.arange(vcount, dtype=np.uint16)
+    return mesh
+
+
 def build_model(
     backend: MaxSceneBackend,
     obj: Any,
@@ -1266,46 +1375,56 @@ def build_model(
         vert_bone_idx = np.zeros((nv, 0), dtype=np.uint8)
         vert_bone_wgt = np.zeros((nv, 0), dtype=np.float32)
 
-    welded = weld_loops(
-        extracted["loop_vidx"],
-        extracted["tri_loops"],
-        extracted["normals_g"],
-        extracted["tangents_g"],
-        extracted["binormals_g"],
-        extracted["uv0_g"],
-        extracted["uv1_g"],
-        extracted["colours"],
-        extracted["mirrored"],
-        quantize_half_uv=True,
-        max_vertices=65536,
-        obj_name=obj_name,
-    )
-    vcount = welded["vcount"]
-    src_vidx = welded["src_vidx"]
+    if fmt == rf.VF_S2_GRASS:
+        mesh = _build_s2_grass_mesh(extracted, obj_name)
+    else:
+        welded = weld_loops(
+            extracted["loop_vidx"],
+            extracted["tri_loops"],
+            extracted["normals_g"],
+            extracted["tangents_g"],
+            extracted["binormals_g"],
+            extracted["uv0_g"],
+            extracted["uv1_g"],
+            extracted["colours"],
+            extracted["mirrored"],
+            quantize_half_uv=fmt not in (rf.VF_S2_STATIC_FLOAT, rf.VF_GRASS),
+            max_vertices=65536,
+            obj_name=obj_name,
+        )
+        vcount = welded["vcount"]
+        src_vidx = welded["src_vidx"]
 
-    mesh = rf.RmvMeshData.empty(vcount, k)
-    mesh.positions = extracted["positions_game"][src_vidx]
-    mesh.normals = welded["normals"]
-    mesh.tangents = welded["tangents"]
-    mesh.binormals = welded["binormals"]
-    mesh.uv0 = welded["uv0"]
-    mesh.uv1 = welded["uv1"]
-    mesh.colours = welded["colours"]
+        mesh = rf.RmvMeshData.empty(vcount, k)
+        mesh.positions = extracted["positions_game"][src_vidx]
+        mesh.normals = welded["normals"]
+        mesh.tangents = welded["tangents"]
+        mesh.binormals = welded["binormals"]
+        mesh.uv0 = welded["uv0"]
+        mesh.uv1 = welded["uv1"]
+        mesh.colours = welded["colours"]
 
-    layout = rf.extra_channels(fmt)
-    if layout:
-        for key, values in mesh_build.load_extra_attributes(backend, obj, layout).items():
-            mesh.extras[key] = values[src_vidx]
+        layout = rf.extra_channels(fmt)
+        if layout:
+            for key, values in mesh_build.load_extra_attributes(backend, obj, layout).items():
+                mesh.extras[key] = values[src_vidx]
 
-    if k:
-        mesh.bone_indices = vert_bone_idx[src_vidx]
-        mesh.bone_weights = vert_bone_wgt[src_vidx]
+        if k:
+            mesh.bone_indices = vert_bone_idx[src_vidx]
+            mesh.bone_weights = vert_bone_wgt[src_vidx]
 
-    mesh.indices = welded["tris"].ravel().astype(np.uint16)
+        mesh.indices = welded["tris"].ravel().astype(np.uint16)
 
     if is_shogun2:
         material = _shogun2_material_from_settings(
-            backend, obj, settings, fmt, version, _extra_data(settings), obj_name
+            backend,
+            obj,
+            settings,
+            fmt,
+            version,
+            _extra_data(settings),
+            obj_name,
+            warnings=warnings,
         )
         model = _assemble_model(settings, material, mesh)
         model.shader_name = material.shader_name

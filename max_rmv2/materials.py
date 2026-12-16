@@ -16,14 +16,16 @@ _TT_BASE_COLOUR = 27
 _TT_MATERIAL_MAP = 29
 
 _ALT_EXTENSIONS = (".dds", ".png", ".tga", ".jpg")
+_STEM_SUFFIXES = (
+    "_su_diffuse",
+    "_sp_diffuse",
+    "_au_diffuse",
+    "_wi_diffuse",
+    "_diffuse",
+)
 
 
-def resolve_texture_path(pack_path: str, texture_root: str) -> str | None:
-    """Resolve a pack-relative texture path against `texture_root`, trying alternate extensions."""
-    if not pack_path or not texture_root:
-        return None
-    rel = pack_path.replace("\\", os.sep).replace("/", os.sep).lstrip(os.sep)
-    candidate = os.path.join(texture_root, rel)
+def _try_texture_candidate(candidate: str) -> str | None:
     if os.path.isfile(candidate):
         return candidate
     stem = os.path.splitext(candidate)[0]
@@ -31,6 +33,32 @@ def resolve_texture_path(pack_path: str, texture_root: str) -> str | None:
         alt = stem + ext
         if os.path.isfile(alt):
             return alt
+    if not os.path.splitext(candidate)[1]:
+        for suffix in _STEM_SUFFIXES:
+            for ext in _ALT_EXTENSIONS:
+                alt = stem + suffix + ext
+                if os.path.isfile(alt):
+                    return alt
+    return None
+
+
+def resolve_texture_path(
+    pack_path: str,
+    texture_root: str,
+    fallback_dir: str = "",
+) -> str | None:
+    """Resolve a pack-relative texture path (or seasonal stem) against `texture_root` or `fallback_dir`."""
+    if not pack_path:
+        return None
+    rel = pack_path.replace("\\", os.sep).replace("/", os.sep).lstrip(os.sep)
+    if texture_root:
+        found = _try_texture_candidate(os.path.join(texture_root, rel))
+        if found is not None:
+            return found
+    if fallback_dir:
+        found = _try_texture_candidate(os.path.join(fallback_dir, os.path.basename(rel)))
+        if found is not None:
+            return found
     return None
 
 
@@ -41,6 +69,7 @@ def build_material(
     alpha_mode: str = "OPAQUE",
     texture_root: str = "",
     prefer_standard_for_scanline: bool = True,
+    fallback_dir: str = "",
 ) -> Any:
     """Create and return a 3ds Max preview material from RMV2 texture slots.
 
@@ -53,7 +82,7 @@ def build_material(
 
     def _resolve(ttype: int) -> str | None:
         raw = by_type.get(ttype)
-        return resolve_texture_path(raw, texture_root) if raw else None
+        return resolve_texture_path(raw, texture_root, fallback_dir=fallback_dir) if raw else None
 
     base_color_path = _resolve(_TT_BASE_COLOUR) or _resolve(_TT_DIFFUSE)
     normal_path = _resolve(_TT_NORMAL)
@@ -85,6 +114,7 @@ def build_multi_sub_material(
     sub_specs: list[tuple[int, str, list[tuple[int, str]], str]],
     texture_root: str = "",
     prefer_standard_for_scanline: bool = True,
+    fallback_dir: str = "",
 ) -> Any:
     """Create a Multi/Sub-Object material (or single material if only one slot exists)."""
     if not sub_specs:
@@ -95,6 +125,7 @@ def build_multi_sub_material(
             alpha_mode="OPAQUE",
             texture_root=texture_root,
             prefer_standard_for_scanline=prefer_standard_for_scanline,
+            fallback_dir=fallback_dir,
         )
     sub_mats: list[Any] = []
     sub_names: list[str] = []
@@ -107,6 +138,7 @@ def build_multi_sub_material(
             alpha_mode=alpha_mode,
             texture_root=texture_root,
             prefer_standard_for_scanline=prefer_standard_for_scanline,
+            fallback_dir=fallback_dir,
         )
         sub_mats.append(mat)
         sub_names.append(sub_name)

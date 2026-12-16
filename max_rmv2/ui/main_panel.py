@@ -220,17 +220,17 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         _set_tip(self.io_unit_label, metadata.FIELD_TOOLTIPS["auto_unit_scale"])
         layout.addWidget(self.io_unit_label)
 
-        model_box = QtWidgets.QGroupBox("Models (.rigid_model_v2, v1-v3 && v5-v8)", inner)
+        model_box = QtWidgets.QGroupBox("Models (.rigid_model_v2, v0-v3 && v5-v8)", inner)
         _set_tip(
             model_box,
-            "Modern and Shogun 2 RigidModel v2 import, export, and multi-root batch export.",
+            "Modern and Shogun 2 (including grass shader) RigidModel v2 import, export, and multi-root batch export.",
         )
         m_lay = QtWidgets.QVBoxLayout(model_box)
         self.btn_import_rmv2 = QtWidgets.QPushButton("Import .rigid_model_v2...", inner)
         _set_tip(
             self.btn_import_rmv2,
-            "Import one or multiple Total War .rigid_model_v2 (v1-v3 Shogun 2, or v5-v8 Rome II "
-            "through Warhammer III) files into the scene.",
+            "Import one or multiple Total War .rigid_model_v2 (v0-v3 Shogun 2 models & grass, "
+            "or v5-v8 Rome II through Warhammer III) files into the scene.",
         )
         self.btn_export_rmv2 = QtWidgets.QPushButton("Export .rigid_model_v2...", inner)
         _set_tip(
@@ -1608,11 +1608,16 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         if self._current_mesh is None:
             return
         ms = metadata.read_mesh_settings(self.backend, self._current_mesh)
+        alpha_mode = (
+            "TRANSPARENT"
+            if metadata.is_shogun2_grass_settings(ms)
+            else ms.alpha_mode
+        )
         mat = materials.build_material(
             backend=self.backend,
             name=ms.model_name or self.backend.get_node_name(self._current_mesh),
             textures=[(s.type_as_int(), s.path) for s in ms.textures],
-            alpha_mode=ms.alpha_mode,
+            alpha_mode=alpha_mode,
             texture_root=self.get_texture_root(),
         )
         self.backend.assign_material(self._current_mesh, mat)

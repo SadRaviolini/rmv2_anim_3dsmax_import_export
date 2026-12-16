@@ -17,7 +17,7 @@ APP_DATA_SLOT_META = 0
 APP_DATA_SLOT_PENDING_WEIGHTS = 1
 APP_DATA_SLOT_EXTRA_ATTRS = 2
 
-RMV2_VERSIONS = (1, 2, 3, 5, 6, 7, 8)
+RMV2_VERSIONS = (0, 1, 2, 3, 5, 6, 7, 8)
 ANIM_VERSIONS = (0, 1, 4, 5, 6, 7, 8)
 ARM_VERSIONS = (0, 1, 2, 3, 4, 5)
 VMPF_VERSIONS = (0, 2, 3)
@@ -40,8 +40,9 @@ RMV2_VERSION_ITEMS: list[tuple[int, str, str]] = [
     (6, "v6 (Attila / Thrones of Britannia)", "RMV2 v6 — Attila & Thrones of Britannia"),
     (5, "v5 (Rome 2)", "RMV2 v5 — Total War: Rome II (UTF-16 strings)"),
     (3, "v3 (Rome 2 UI / Shogun 2)", "RMV2 v3 — Shogun 2 material layout (also used for Rome II 3D UI)"),
-    (2, "v2 (Shogun 2)", "RMV2 v2 — Shogun 2 standard model layout"),
+    (2, "v2 (Shogun 2)", "RMV2 v2 — Shogun 2 standard model & grass layout"),
     (1, "v1 (Shogun 2)", "RMV2 v1 — Early Shogun 2 model layout (no shader name in material)"),
+    (0, "v0 (Early Shogun 2 / Empire)", "RMV2 v0 — Early Shogun 2 / Empire layout (no model metadata block or shader name)"),
 ]
 
 ARM_VERSION_ITEMS: list[tuple[int, str, str]] = [
@@ -96,6 +97,7 @@ VERTEX_FORMAT_ITEMS = [
     ("S2_STATIC", "Shogun 2 Static", "Like Static with a single UV channel (28 bytes)"),
     ("S2_STATIC_FLOAT", "Shogun 2 Static (float)", "Static with full float32 positions and UVs (44 bytes)"),
     ("S2_BOW_WAVE", "Shogun 2 Bow Wave", "Ship bow wave layout (24 bytes)"),
+    ("S2_GRASS", "Shogun 2 Grass", "Shogun 2 ground-clutter grass (material_type=3): half4 pos, float2 UV, BGRA lighting normal, face normal & wind-alpha colour (28 bytes)"),
     (VMPF_SKINNED, "VMPF Skinned", "Shogun 2 unit part skinned to up to 2 skeleton bones (vertices stored bone-local)"),
     (VMPF_RIGID, "VMPF Rigid", "Shogun 2 rigid/named variant part (64-byte unskinned vertex)"),
 ]
@@ -164,7 +166,10 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "anim_frame_end": "Last timeline frame to sample when exporting Animation mode.",
     "model_name": "Part/mesh name written inside the RMV2 material header (up to 31 characters).",
     "vertex_format": "Vertex buffer layout and bone influence count for this mesh.",
-    "material_id": "CA ModelMaterialEnum shader/material identifier (only RMV2 v5+).",
+    "material_id": (
+        "CA ModelMaterialEnum shader/material identifier (RMV2 v5+ weighted materials, "
+        "or Shogun 2 materials such as 'shogun2_grass (3)')."
+    ),
     "material_id_raw": "Numeric ModelMaterialEnum value used when Material ID is set to Other (raw id).",
     "alpha_mode": "Alpha blending/cutout int parameter (INT_PARAM_ALPHA) written on RMV2 v5+ weighted materials.",
     "render_flag": "Per-model bitmask / render flags stored in the RMV2 common header.",
@@ -173,7 +178,11 @@ FIELD_TOOLTIPS: dict[str, str] = {
     "filters": "Visibility/campaign filter string stored in the RMV2 material header.",
     "matrix_index": "Single bone index a rigid piece moves with (-1 if unattached or skinned via weights).",
     "parent_matrix_index": "Optional parent bone/matrix index in RMV2 v5+ materials (-1 if none).",
-    "textures": "Texture paths (or bare texture set names in ARM / Rigid) written into the material's texture slots.",
+    "textures": (
+        "Texture paths written into the material's texture slots "
+        "(Shogun 2 grass uses the base stem without _<season>_diffuse.dds, "
+        "e.g. 'battleterrain/vegetation/climate/japan_deciduous/grass/grass')."
+    ),
     "shader_params": "Named float and vec4 material shader parameters (used by ARM v4+, Rigid v4+, VMPF, and VWM v1).",
     "material_names": "Material set names stored in VMPF trailers (v3) or per-part headers (VMPF Rigid).",
     "has_attachment": "Write the optional trailing attachment point transform block on VMPF export.",
@@ -205,6 +214,7 @@ VERTEX_FORMAT_TO_INT = {
     "S2_STATIC": rf.VF_S2_STATIC_NO_UV2,
     "S2_STATIC_FLOAT": rf.VF_S2_STATIC_FLOAT,
     "S2_BOW_WAVE": rf.VF_S2_BOW_WAVE,
+    "S2_GRASS": rf.VF_S2_GRASS,
 }
 VERTEX_FORMAT_FROM_INT = {v: k for k, v in VERTEX_FORMAT_TO_INT.items()}
 
@@ -649,6 +659,17 @@ def ensure_default_params(settings: RootSettings | MeshSettings) -> None:
     settings.shader_params_initialized = True
 
 
+def is_shogun2_grass_settings(settings: MeshSettings | None) -> bool:
+    """Return True when `settings` configures a Shogun 2 grass shader/vertex layout."""
+    if settings is None:
+        return False
+    if settings.material_id == "shogun2_grass":
+        return True
+    if settings.material_id == "OTHER" and int(settings.material_id_raw) == rf.MAT_S2_GRASS:
+        return True
+    return settings.vertex_format == "S2_GRASS"
+
+
 def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> None:
     """Populate missing core texture slots once for scratch/uninitialized meshes."""
     if settings.textures_initialized:
@@ -665,6 +686,17 @@ def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> 
         for tid in arm_slot_ids:
             if tid not in present:
                 settings.textures.append(TextureSlot.from_int(tid, ""))
+        settings.textures_initialized = True
+        return
+    if c == "RMV2" and is_shogun2_grass_settings(settings):
+        present = {slot.type_as_int() for slot in settings.textures}
+        if rf.TEXTURE_TYPE_DIFFUSE not in present:
+            settings.textures.append(
+                TextureSlot.from_int(
+                    rf.TEXTURE_TYPE_DIFFUSE,
+                    "battleterrain/vegetation/climate/japan_deciduous/grass/grass",
+                )
+            )
         settings.textures_initialized = True
         return
     present = {slot.type_as_int() for slot in settings.textures}

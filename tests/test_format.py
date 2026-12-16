@@ -622,6 +622,7 @@ class TestEveryLayoutWrites(unittest.TestCase):
                 rf.VF_CUSTOM_TERRAIN, rf.VF_CUSTOM_TERRAIN2,
                 rf.VF_POSITION_UV, rf.VF_S2_STATIC_NO_UV2,
                 rf.VF_S2_STATIC_FLOAT, rf.VF_S2_BOW_WAVE,
+                rf.VF_S2_GRASS,
                 rf.VF_VEGETATION, rf.VF_TREE_BILLBOARD, rf.VF_GRASS,
                 rf.VF_POSITION_HALF, rf.VF_SWAY)
 
@@ -666,6 +667,43 @@ class TestEveryLayoutWrites(unittest.TestCase):
         mesh.raw_block = None
         self.assertEqual(rf.encode_vertices(mesh, rf.VF_CUSTOM_TERRAIN2, 6),
                          blob)
+
+    def test_shogun2_grass_bgra_and_float32_uv_roundtrip(self):
+        dt = rf._vertex_dtype(rf.VF_S2_GRASS, 2)
+        self.assertEqual(dt.itemsize, 28)
+        self.assertTrue(rf.has_colour(rf.VF_S2_GRASS, 2))
+        mesh = rf.RmvMeshData.empty(3, 0)
+        mesh.positions = np.array(
+            [[-0.4375, 0.875, -0.335], [-1.0, 0.0, 0.55], [0.125, 0.0, -1.25]],
+            dtype=np.float32,
+        )
+        mesh.uv0 = np.array(
+            [[0.123456, 0.654321], [0.987654, 0.111111], [0.5, 0.25]],
+            dtype=np.float32,
+        )
+        n0 = np.array([0.5, 0.8, -0.3], dtype=np.float32)
+        n0 = n0 / np.linalg.norm(n0)
+        mesh.normals = np.tile(n0, (3, 1))
+        mesh.indices = np.array([0, 1, 2], dtype=np.uint16)
+        fn = rf._compute_triangle_face_normals(mesh.positions, mesh.indices)
+        mesh.extras["face_normal"] = fn
+        # RGBA (0.8, 0.4, 0.2, 0.6) -> BGRA [51, 102, 204, 153]
+        mesh.colours = np.tile(
+            np.array([0.8, 0.4, 0.2, 0.6], dtype=np.float32), (3, 1)
+        )
+        blob = rf.encode_vertices(mesh, rf.VF_S2_GRASS, 2)
+        raw = np.frombuffer(blob, dtype=dt)
+        self.assertTrue((raw["pos"][:, 3] == np.float16(1.0)).all())
+        np.testing.assert_allclose(raw["uv"], mesh.uv0, atol=1e-6)
+        self.assertEqual(raw["normal"][0, 3], 0)
+        self.assertEqual(raw["face_normal"][0, 3], 0)
+        self.assertEqual(list(raw["col"][0]), [51, 102, 204, 153])
+
+        dec = rf.decode_vertices(blob, 0, 3, 28, rf.VF_S2_GRASS, 2)
+        np.testing.assert_allclose(dec.uv0, mesh.uv0, atol=1e-6)
+        np.testing.assert_allclose(dec.normals, mesh.normals, atol=1.0 / 127.0)
+        np.testing.assert_allclose(dec.extras["face_normal"], fn, atol=1.0 / 127.0)
+        np.testing.assert_allclose(dec.colours, mesh.colours, atol=1.0 / 255.0)
 
 
 class TestFixedFieldJunk(unittest.TestCase):
@@ -2343,6 +2381,78 @@ class TestShogun2File(unittest.TestCase):
         out = rf.load(bytes(blob))
         self.assertEqual(out.lods[0].declared_sizes, (0, 0))
         self.assertEqual(rf.save(out), bytes(blob))
+
+    def test_grass_material_v0_to_v3_and_stride28_disambiguation(self):
+        """material_id=3 disambiguates stride 28 to VF_S2_GRASS across v0-v3
+        while regular Shogun 2 material_id=21 at stride 28 stays VF_S2_STATIC_NO_UV2."""
+        for version in (0, 1, 2, 3):
+            with self.subTest(version=version):
+                mesh = rf.RmvMeshData.empty(3, 0)
+                mesh.positions = np.array(
+                    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    dtype=np.float32,
+                )
+                mesh.uv0 = np.array(
+                    [[0.25, 0.75], [0.5, 0.25], [0.125, 0.875]],
+                    dtype=np.float32,
+                )
+                mesh.normals = np.tile(np.array([0.0, 1.0, 0.0], np.float32), (3, 1))
+                mesh.colours = np.tile(
+                    np.array([1.0, 1.0, 1.0, 0.5], np.float32), (3, 1)
+                )
+                mesh.indices = np.array([0, 1, 2], dtype=np.uint16)
+
+                mat = rf.Shogun2Material.build(
+                    version=version,
+                    material_id=rf.MAT_S2_GRASS,
+                    shader_name="rigid_default",
+                    texture_paths=("battleterrain/vegetation/climate/japan_deciduous/grass/grass",),
+                    bone_index=None,
+                    texture_slots=1,
+                )
+                mat.vertex_format = rf.VF_S2_GRASS
+                rmv = rf.RmvFile(
+                    version=version,
+                    skeleton_name="" if version == 0 else "",
+                    lods=[
+                        rf.RmvLod(
+                            camera_distance=22.0,
+                            lod_level=0,
+                            models=[
+                                rf.RmvModel(
+                                    material=mat,
+                                    mesh=mesh,
+                                    render_flag=0,
+                                    shader_name=mat.shader_name,
+                                )
+                            ],
+                        )
+                    ],
+                )
+                blob = rf.save(rmv)
+                first_off = struct.unpack_from("<4If", blob, 12)[3]
+                self.assertEqual(
+                    first_off, (12 + 20) if version == 0 else (12 + 20 + 516)
+                )
+                v_off = struct.unpack_from("<2H5I", blob, first_off)[3]
+                self.assertEqual(v_off, 0x0270 if version >= 2 else 0x0230)
+                reloaded = rf.load(blob)
+                rm = reloaded.lods[0].models[0]
+                self.assertEqual(reloaded.version, version)
+                self.assertEqual(rm.material.material_id, rf.MAT_S2_GRASS)
+                self.assertEqual(rm.material.vertex_format, rf.VF_S2_GRASS)
+                self.assertEqual(rm.material.model_name, "")
+                self.assertIsNone(rm.material.bone_index)
+                self.assertEqual(
+                    rm.material.texture_paths,
+                    ["battleterrain/vegetation/climate/japan_deciduous/grass/grass"],
+                )
+                self.assertEqual(rm.material.shader_name, "rigid_default")
+                np.testing.assert_allclose(rm.mesh.uv0, mesh.uv0, atol=1e-6)
+                self.assertEqual(rf.save(reloaded), blob)
+
+        self.assertEqual(rf._shogun2_vertex_format(28, rf.MAT_S2_GRASS), rf.VF_S2_GRASS)
+        self.assertEqual(rf._shogun2_vertex_format(28, 21), rf.VF_S2_STATIC_NO_UV2)
 
 
 # ---------------------------------------------------------------------------

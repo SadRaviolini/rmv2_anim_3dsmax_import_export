@@ -49,9 +49,9 @@ import numpy as np
 # layout to versions 5 and up - see _load_shogun2.  1 and 2 are Shogun 2;
 # 3 is the same layout carried into Rome 2, which uses it for the 3D user
 # interface models it inherited, and nothing else.
-SHOGUN2_VERSIONS = (1, 2, 3)
+SHOGUN2_VERSIONS = (0, 1, 2, 3)
 
-SUPPORTED_VERSIONS = (1, 2, 3, 5, 6, 7, 8)
+SUPPORTED_VERSIONS = (0, 1, 2, 3, 5, 6, 7, 8)
 
 # VertexFormat
 VF_STATIC = 0
@@ -109,6 +109,11 @@ VF_POSITION_HALF = 107    # stride 8
 # bounding box exactly, which is how the reading was confirmed.
 VF_SWAY = 108             # stride 20
 
+# Shogun 2 grass (material_type = 3): half4 position (w=1.0), float2 UV,
+# BGRA lighting normal (NORMAL0), BGRA geometric card face normal (NORMAL1),
+# and BGRA vertex colour + wind sway weight alpha (COLOR0). Total 28 bytes.
+VF_S2_GRASS = 109         # stride 28
+
 # What such a mesh declares in the file.  Kept as a constant of its own
 # because 12 is not a layout this module can size on its own - only the
 # pairing with a stride of 20 identifies it.
@@ -126,6 +131,7 @@ VERTEX_FORMAT_NAMES = {
     VF_S2_STATIC_NO_UV2: "Shogun2_Static",
     VF_S2_STATIC_FLOAT: "Shogun2_StaticFloat",
     VF_S2_BOW_WAVE: "Shogun2_BowWave",
+    VF_S2_GRASS: "Shogun2_Grass",
     VF_VEGETATION: "Vegetation",
     VF_TREE_BILLBOARD: "TreeBillboard",
     VF_GRASS: "Grass",
@@ -137,6 +143,7 @@ VERTEX_FORMAT_NAMES = {
 
 # ModelMaterialEnum (ushort in the file)
 MATERIAL_NAMES = {
+    3: "shogun2_grass",
     22: "bow_wave",
     26: "non_renderable",
     29: "texture_combo_vertex_wind",
@@ -190,6 +197,7 @@ MATERIAL_NAMES = {
 }
 MATERIAL_IDS = {v: k for k, v in MATERIAL_NAMES.items()}
 
+MAT_S2_GRASS = 3
 MAT_CUSTOM_TERRAIN = 49
 MAT_TERRAIN_TILES = 101
 MAT_WEIGHTED = 65
@@ -608,11 +616,40 @@ def _vertex_dtype(vertex_format: int, version: int) -> np.dtype:
         # no equivalent in RmvMeshData and is preserved via raw_block.
         fields = [("pos", "<f2", (4,)), ("pos2", "<f2", (4,)),
                   ("uv", "<f2", (2,)), ("unknown", "<f4")]
+    elif vertex_format == VF_S2_GRASS:
+        # 28-byte Shogun 2 grass layout: half4 pos (w=1.0), float2 UV,
+        # BGRA lighting normal, BGRA card face normal, and BGRA colour/wind alpha.
+        fields = [("pos", "<f2", (4,)), ("uv", "<f4", (2,)),
+                  ("normal", "u1", (4,)), ("face_normal", "u1", (4,)),
+                  ("col", "u1", (4,))]
     else:
         raise RmvFormatError(
             f"Unsupported vertex format {vertex_format} "
             f"({VERTEX_FORMAT_NAMES.get(vertex_format, 'unknown')})")
     return np.dtype(fields)
+
+
+def _compute_triangle_face_normals(positions: np.ndarray,
+                                   indices: np.ndarray) -> np.ndarray:
+    """Per-vertex geometric triangle face normals in game space."""
+    pos = np.asarray(positions, dtype=np.float64)
+    n = len(pos)
+    out = np.zeros((n, 3), dtype=np.float64)
+    idx = np.asarray(indices, dtype=np.int64).ravel()
+    usable = (len(idx) // 3) * 3
+    if usable >= 3 and n > 0:
+        tris = idx[:usable].reshape(-1, 3)
+        p0 = pos[tris[:, 0]]
+        p1 = pos[tris[:, 1]]
+        p2 = pos[tris[:, 2]]
+        fn = np.cross(p1 - p0, p2 - p0)
+        fl = np.linalg.norm(fn, axis=1, keepdims=True)
+        fn = np.where(fl > 1e-12, fn / np.maximum(fl, 1e-12), [0.0, 1.0, 0.0])
+        for c in range(3):
+            np.add.at(out, tris[:, c], fn)
+    ol = np.linalg.norm(out, axis=1, keepdims=True)
+    out = np.where(ol > 1e-12, out / np.maximum(ol, 1e-12), [0.0, 1.0, 0.0])
+    return out.astype(np.float32)
 
 
 def vertex_stride(vertex_format: int, version: int) -> int:
@@ -752,6 +789,18 @@ def decode_vertices(buf: bytes, offset: int, count: int, stride: int,
             # for; they keep their raw byte values.
             mesh.extras["col1"] = raw["col1"].astype(np.float32)
             mesh.extras["col2"] = raw["col2"].astype(np.float32)
+    elif vertex_format == VF_S2_GRASS:
+        mesh.positions = _decode_position_half4(raw["pos"])
+        mesh.uv0 = raw["uv"].astype(np.float32)
+        # D3DCOLOR / VAF_BYTE_4 BGRA swizzle: [Z, Y, X, W] and [B, G, R, A]
+        mesh.normals = (
+            raw["normal"][:, [2, 1, 0]].astype(np.float32) / 255.0 * 2.0 - 1.0
+        )
+        mesh.extras["face_normal"] = (
+            raw["face_normal"][:, [2, 1, 0]].astype(np.float32)
+            / 255.0 * 2.0 - 1.0
+        )
+        mesh.colours = raw["col"][:, [2, 1, 0, 3]].astype(np.float32) / 255.0
 
     mesh.raw_block = bytes(buf[offset:offset + count * stride])
     mesh.raw_format = vertex_format
@@ -767,6 +816,32 @@ def _encode_vertices_shogun2(mesh: RmvMeshData, raw: np.ndarray,
     decode_vertices).  The bow wave's second position channel - where the
     crest travels to - has no standard field to live in and rides in
     mesh.extras, the same way a vegetation vertex's does."""
+    if vertex_format == VF_S2_GRASS:
+        raw["pos"] = encode_position_half4(mesh.positions, high_precision=False)
+        raw["uv"] = np.asarray(mesh.uv0, np.float32)
+        raw["normal"] = _encode_byte_vec(
+            np.asarray(mesh.normals, np.float32)[:, ::-1]
+        )
+        face_nrm = mesh.extras.get("face_normal")
+        if (
+            face_nrm is None
+            or np.asarray(face_nrm).shape != (mesh.vertex_count, 3)
+        ):
+            if len(mesh.indices) >= 3:
+                face_nrm = _compute_triangle_face_normals(
+                    mesh.positions, mesh.indices
+                )
+            else:
+                face_nrm = np.asarray(mesh.normals, np.float32)
+        else:
+            face_nrm = np.asarray(face_nrm, np.float32)
+        raw["face_normal"] = _encode_byte_vec(face_nrm[:, ::-1])
+        col_rgba = np.clip(
+            np.round(np.asarray(mesh.colours, np.float32) * 255.0), 0, 255
+        ).astype(np.uint8)
+        raw["col"] = col_rgba[:, [2, 1, 0, 3]]  # RGBA -> BGRA
+        return raw.tobytes()
+
     names = dt.names
     if vertex_format == VF_S2_BOW_WAVE:
         raw["pos"] = encode_position_half4(mesh.positions, high_precision)
@@ -799,6 +874,7 @@ EXTRA_CHANNELS = {
     VF_VEGETATION: {"pivot": 4, "wind": 8},
     VF_TREE_BILLBOARD: {"unknown": 4},
     VF_S2_BOW_WAVE: {"pos2": 4, "unknown": 1},
+    VF_S2_GRASS: {"face_normal": 3},
     VF_POSITION_HALF: {"w": 1},
     VF_CUSTOM_TERRAIN2: {"col1": 4, "col2": 4},
 }
@@ -905,7 +981,7 @@ def encode_vertices(mesh: RmvMeshData, vertex_format: int, version: int,
     names = dt.names
 
     if vertex_format in (VF_S2_POSITION_UV, VF_S2_STATIC_NO_UV2,
-                         VF_S2_STATIC_FLOAT, VF_S2_BOW_WAVE):
+                         VF_S2_STATIC_FLOAT, VF_S2_BOW_WAVE, VF_S2_GRASS):
         return _encode_vertices_shogun2(mesh, raw, dt, vertex_format,
                                         high_precision)
 
@@ -1644,6 +1720,14 @@ class Shogun2Material:
         no bone field at all (32 and friends).
         """
         blob = bytearray()
+        if material_id == MAT_S2_GRASS:
+            if version >= 2:
+                blob += _encode_fixed_utf16(shader_name or "rigid_default",
+                                            _S2_STR32)
+            stem_path = next((str(p) for p in texture_paths if p), "")
+            blob += _encode_fixed_utf16(stem_path, _S2_STR256)
+            return Shogun2Material.parse(bytes(blob), 0, material_id, version,
+                                         len(blob))
         if version >= 2:
             blob += _encode_fixed_utf16(shader_name, _S2_STR32)
         blob += _encode_fixed_utf16(model_name, _S2_STR32)
@@ -1671,6 +1755,17 @@ class Shogun2Material:
             mat._original[key] = value
             pos += width
             return value
+
+        # Material 3 (grass) carries an optional v2+ shader name followed by
+        # one 512-byte UTF-16LE texture stem, with no model_name or bone_index.
+        if material_id == MAT_S2_GRASS:
+            if version >= 2 and size >= _S2_STR32:
+                mat.shader_name = take_str("shader_name", _S2_STR32)
+            else:
+                mat.shader_name = "rigid_default"
+            for i in range((size - pos) // _S2_STR256):
+                mat.texture_paths.append(take_str(f"texture{i}", _S2_STR256))
+            return mat
 
         # Material 22 (bow_wave) carries a shader name and nothing else;
         # every other id seen starts with the model name in v1 and with
@@ -2304,6 +2399,12 @@ _S2_FORMAT_BY_STRIDE = {
 
 
 def _shogun2_vertex_format(stride: int, material_id: int) -> int:
+    if material_id == MAT_S2_GRASS:
+        if stride != 28:
+            raise RmvFormatError(
+                f"Unexpected Shogun 2 grass vertex stride {stride} (expected 28)"
+            )
+        return VF_S2_GRASS
     try:
         return _S2_FORMAT_BY_STRIDE[stride]
     except KeyError:
@@ -2355,11 +2456,16 @@ def _load_shogun2_model(buf: bytes, offset: int,
 
 
 def _load_shogun2(data: bytes, version: int) -> RmvFile:
-    """Parse a Shogun 2 (v1/v2) file.  See _S2_FILE_HEADER for the layout
+    """Parse a Shogun 2 (v0-v3) file.  See _S2_FILE_HEADER for the layout
     differences against v5+."""
     magic, version, lod_count = _S2_FILE_HEADER.unpack_from(data, 0)
     if lod_count > 100:
         raise RmvFormatError(f"Implausible lod count {lod_count}")
+
+    min_header = (_S2_FILE_HEADER.size + _LOD_HEADER_V5_V6.size * lod_count
+                  + (4 + _S2_NAME_SIZE if version >= 1 else 0))
+    if len(data) < min_header:
+        raise RmvFormatError("File too small to be a RMV2 file")
 
     pos = _S2_FILE_HEADER.size
     lod_headers = []
@@ -2369,9 +2475,13 @@ def _load_shogun2(data: bytes, version: int) -> RmvFile:
         pos += _LOD_HEADER_V5_V6.size
         lod_headers.append((mesh_count, first, camera, (vsize, isize)))
 
-    (unknown,) = struct.unpack_from("<I", data, pos)
-    pos += 4
-    skeleton = _decode_fixed_utf16(data[pos:pos + _S2_NAME_SIZE])
+    if version >= 1:
+        (unknown,) = struct.unpack_from("<I", data, pos)
+        pos += 4
+        skeleton = _decode_fixed_utf16(data[pos:pos + _S2_NAME_SIZE])
+    else:
+        unknown = 0
+        skeleton = ""
 
     rmv = RmvFile(version=version, skeleton_name=skeleton,
                   unknown_s2=unknown)
@@ -2395,7 +2505,7 @@ def _load_shogun2(data: bytes, version: int) -> RmvFile:
 
 def load(data: bytes) -> RmvFile:
     """Parse a .rigid_model_v2 file from bytes."""
-    if len(data) < _FILE_HEADER.size:
+    if len(data) < _S2_FILE_HEADER.size:
         raise RmvFormatError("File too small to be a RMV2 file")
     magic, version = struct.unpack_from("<4sI", data, 0)
     if magic != b"RMV2":
@@ -2407,6 +2517,8 @@ def load(data: bytes) -> RmvFile:
             f"(supported: {SUPPORTED_VERSIONS})")
     if version in SHOGUN2_VERSIONS:
         return _load_shogun2(data, version)
+    if len(data) < _FILE_HEADER.size:
+        raise RmvFormatError("File too small to be a RMV2 file")
 
     file_header = _file_header_struct(version)
     magic, version, lod_count, skeleton = file_header.unpack_from(data, 0)
@@ -2469,11 +2581,12 @@ def load(data: bytes) -> RmvFile:
 
 def _save_shogun2(rmv: RmvFile, high_precision: bool,
                   verify: bool) -> bytes:
-    """Serialize a Shogun 2 (v1/v2) file."""
+    """Serialize a Shogun 2 (v0-v3) file."""
     version = rmv.version
     header_block = (_S2_FILE_HEADER.size
-                    + _LOD_HEADER_V5_V6.size * len(rmv.lods)
-                    + 4 + _S2_NAME_SIZE)
+                    + _LOD_HEADER_V5_V6.size * len(rmv.lods))
+    if version >= 1:
+        header_block += 4 + _S2_NAME_SIZE
 
     encoded = []
     for lod in rmv.lods:
@@ -2509,8 +2622,9 @@ def _save_shogun2(rmv: RmvFile, high_precision: bool,
             running += (_S2_COMMON_HEADER.size + len(material_blob)
                         + len(vertex_blob) + len(index_blob))
 
-    out += struct.pack("<I", rmv.unknown_s2)
-    out += _encode_fixed_utf16(rmv.skeleton_name, _S2_NAME_SIZE)
+    if version >= 1:
+        out += struct.pack("<I", rmv.unknown_s2)
+        out += _encode_fixed_utf16(rmv.skeleton_name, _S2_NAME_SIZE)
 
     for lod, entries in zip(rmv.lods, encoded):
         for model, material_blob, vertex_blob, index_blob in entries:

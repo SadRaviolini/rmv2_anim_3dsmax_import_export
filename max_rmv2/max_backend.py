@@ -954,9 +954,10 @@ class LiveMaxBackend(MaxSceneBackend):
             rgb = _read_map(0, 3)
             alpha_map = _read_map(-2, 3)
             colours = None
-            if rgb is not None:
+            if rgb is not None or alpha_map is not None:
                 colours = np.ones((nf * 3, 4), dtype=np.float32)
-                colours[:, :3] = np.clip(rgb, 0.0, 1.0)
+                if rgb is not None:
+                    colours[:, :3] = np.clip(rgb, 0.0, 1.0)
                 if alpha_map is not None:
                     colours[:, 3] = np.clip(alpha_map[:, 0], 0.0, 1.0)
 
