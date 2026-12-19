@@ -158,6 +158,8 @@ def _import_skinned_part(
     skel_root: Any,
     frames: dict[int, np.ndarray],
     warnings: list[str],
+    create_smoothing_groups: bool = True,
+    import_explicit_normals: bool = True,
     import_as_editable_poly: bool = False,
 ) -> tuple[Any, int, int]:
     pdata = _skinned_part_data(
@@ -170,6 +172,11 @@ def _import_skinned_part(
         frames=frames,
         warnings=warnings,
     )
+    sg_arr = (
+        None
+        if create_smoothing_groups
+        else np.zeros((len(pdata["tris"]),), dtype=np.uint32)
+    )
     node = backend.create_mesh_node(
         name=name,
         positions=pdata["positions"],
@@ -178,6 +185,8 @@ def _import_skinned_part(
         uv1=None,
         colours=pdata["colours"],
         normals=pdata["normals"],
+        smoothing_groups=sg_arr,
+        apply_explicit_normals=bool(import_explicit_normals),
         import_as_editable_poly=import_as_editable_poly,
         world_mat4=np.eye(4, dtype=np.float64),
         parent=lod_node,
@@ -309,8 +318,88 @@ def _import_single_vwm(
     total_verts = 0
     total_tris = 0
     hide_variants = bool(opts.get("hide_variants", True))
+    create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
+    import_explicit_normals = bool(opts.get("import_explicit_normals", True))
     import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
+    build_mats = bool(opts.get("build_materials", True))
+    texture_root = str(opts.get("texture_root", ""))
     fallback_dir = os.path.dirname(filepath)
+
+    combined_assignments: list[rmv2_materials.LodMaterialAssignment] | None = None
+    if combine_lods:
+        vwm_lod_specs: list[tuple[str, list[rmv2_materials.SubMaterialEntry]]] = []
+        for lod_idx, (_level, vwm) in enumerate(loaded_lods):
+            combined_name = scene_layout.combined_lod_name(
+                stem, lod_idx, len(loaded_lods)
+            )
+            entries: list[rmv2_materials.SubMaterialEntry] = []
+            sub_idx = 0
+            for part in vwm.parts:
+                sub_idx += 1
+                pname = part.name or f"{combined_name}_mat{sub_idx}"
+                key = rmv2_materials.make_sub_material_key(
+                    material_id=None,
+                    vertex_format=f"VWM_v{int(vwm.version)}_skinned",
+                    shader_name="",
+                    raw_alpha_mode="OPAQUE",
+                    preview_alpha_mode="OPAQUE",
+                    render_flag=0,
+                    raw_textures=(),
+                    preview_textures=(),
+                    part_name=pname,
+                )
+                entries.append(
+                    rmv2_materials.SubMaterialEntry(
+                        key=key,
+                        name=pname,
+                        preview_textures=[],
+                        preview_alpha="OPAQUE",
+                        fallback_dir=fallback_dir,
+                    )
+                )
+            for a_idx, att in enumerate(vwm.attachments):
+                sub_idx += 1
+                aname = att.name or f"{combined_name}_attach{a_idx}"
+                _tex, _att_settings, mat_textures = (
+                    import_arm._arm_textures_and_settings(
+                        att.mesh, name=aname, layer_name=None
+                    )
+                )
+                key = rmv2_materials.make_sub_material_key(
+                    material_id=None,
+                    vertex_format=f"VWM_v{int(vwm.version)}_attach_v{int(att.mesh.version)}",
+                    shader_name="",
+                    raw_alpha_mode="OPAQUE",
+                    preview_alpha_mode="OPAQUE",
+                    render_flag=0,
+                    raw_textures=mat_textures,
+                    preview_textures=mat_textures,
+                    texture_flags=att.mesh.texture_flags,
+                    part_name=aname,
+                )
+                entries.append(
+                    rmv2_materials.SubMaterialEntry(
+                        key=key,
+                        name=aname,
+                        preview_textures=mat_textures,
+                        preview_alpha="OPAQUE",
+                        fallback_dir=fallback_dir,
+                    )
+                )
+            vwm_lod_specs.append((combined_name, entries))
+
+        combined_assignments = rmv2_materials.plan_lod_materials(
+            backend=backend,
+            lod_entries=vwm_lod_specs,
+            shared_base_name=stem,
+            build_materials=build_mats,
+            texture_root=texture_root,
+            default_fallback_dir=fallback_dir,
+        )
+
+    att_mat_cache: dict[rmv2_materials.SubMaterialKey, Any] | None = (
+        {} if len(loaded_lods) > 1 else None
+    )
 
     for lod_idx, (level, vwm) in enumerate(loaded_lods):
         if create_helpers:
@@ -328,17 +417,22 @@ def _import_single_vwm(
         lod_all_nodes: list[Any] = []
 
         if combine_lods:
+            assert combined_assignments is not None
+            asgn = combined_assignments[lod_idx]
             combined_name = scene_layout.combined_lod_name(
                 stem, lod_idx, len(loaded_lods)
             )
             combined_parts: list[dict[str, Any]] = []
-            sub_specs: list[tuple[int, str, list[tuple[int, str]], str]] = []
             sub_idx = 0
 
             for p_idx, part in enumerate(vwm.parts):
-                mat_id = sub_idx + 1
+                mat_id = (
+                    asgn.mat_ids[sub_idx]
+                    if sub_idx < len(asgn.mat_ids)
+                    else (sub_idx + 1)
+                )
                 sub_idx += 1
-                pname = part.name or f"{combined_name}_mat{mat_id}"
+                pname = part.name or f"{combined_name}_mat{sub_idx}"
                 pdata = _skinned_part_data(
                     vwm,
                     part,
@@ -351,12 +445,15 @@ def _import_single_vwm(
                 )
                 pdata["mat_id"] = mat_id
                 combined_parts.append(pdata)
-                sub_specs.append((mat_id, pname, [], "OPAQUE"))
                 total_verts += pdata["vertex_count"]
                 total_tris += pdata["tri_count"]
 
             for a_idx, att in enumerate(vwm.attachments):
-                mat_id = sub_idx + 1
+                mat_id = (
+                    asgn.mat_ids[sub_idx]
+                    if sub_idx < len(asgn.mat_ids)
+                    else (sub_idx + 1)
+                )
                 sub_idx += 1
                 aname = att.name or f"{combined_name}_attach{a_idx}"
                 att_mesh = att.mesh
@@ -380,7 +477,7 @@ def _import_single_vwm(
                             normals.astype(np.float64) @ bone_world[:3, :3].T
                         ).astype(np.float32)
 
-                _tex, att_settings, mat_textures = (
+                _tex, att_settings, _mat_textures = (
                     import_arm._arm_textures_and_settings(
                         att_mesh, name=aname, layer_name=node_layer
                     )
@@ -411,7 +508,6 @@ def _import_single_vwm(
                         "bone_weights": att_bw,
                     }
                 )
-                sub_specs.append((mat_id, aname, mat_textures, "OPAQUE"))
                 total_verts += n_att
                 total_tris += len(tris_max)
 
@@ -423,17 +519,12 @@ def _import_single_vwm(
                     parent=None,
                     layer_name=node_layer,
                     skeleton_root=skel_root,
+                    create_smoothing_groups=create_smoothing_groups,
+                    import_explicit_normals=import_explicit_normals,
                     import_as_editable_poly=import_as_editable_poly,
                 )
-                if opts.get("build_materials", True):
-                    mat = rmv2_materials.build_multi_sub_material(
-                        backend=backend,
-                        name=combined_name,
-                        sub_specs=sub_specs,
-                        texture_root=str(opts.get("texture_root", "")),
-                        fallback_dir=fallback_dir,
-                    )
-                    backend.assign_material(node, mat)
+                if build_mats and asgn.material is not None:
+                    backend.assign_material(node, asgn.material)
                 lod_all_nodes.append(node)
                 created_nodes.append(node)
                 total_meshes += 1
@@ -454,6 +545,8 @@ def _import_single_vwm(
                     skel_root=skel_root,
                     frames=frames,
                     warnings=warnings,
+                    create_smoothing_groups=create_smoothing_groups,
+                    import_explicit_normals=import_explicit_normals,
                     import_as_editable_poly=import_as_editable_poly,
                 )
                 part_nodes.append(node)
@@ -482,6 +575,7 @@ def _import_single_vwm(
                     options=opts,
                     bone_nodes=bone_nodes if opts.get("attach_skeleton", True) else None,
                     fallback_dir=fallback_dir,
+                    single_mat_cache=att_mat_cache,
                 )
                 lod_all_nodes.append(att_node)
                 created_nodes.append(att_node)

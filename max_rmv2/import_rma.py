@@ -9,6 +9,7 @@ from tw_formats import anim_format as af
 from tw_formats import arm_format as armf
 
 from . import import_anim, import_arm
+from . import materials as rmv2_materials
 from .max_backend import MaxSceneBackend, get_default_backend
 
 
@@ -30,15 +31,22 @@ def _import_single_rma(
     opts: dict[str, Any],
     *,
     target_layer: str | None = None,
+    preloaded_arm: armf.ArmFile | None = None,
+    combined_assignment: rmv2_materials.LodMaterialAssignment | None = None,
+    piece_assignment: rmv2_materials.LodMaterialAssignment | None = None,
+    single_mat_cache: dict[rmv2_materials.SubMaterialKey, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     warnings: list[str] = []
 
-    with open(filepath, "rb") as handle:
-        data = handle.read()
-    try:
-        arm = armf.load(data, allow_trailing=True)
-    except armf.ArmFormatError as exc:
-        raise RmaImportError(str(exc)) from exc
+    if preloaded_arm is not None:
+        arm = preloaded_arm
+    else:
+        with open(filepath, "rb") as handle:
+            data = handle.read()
+        try:
+            arm = armf.load(data, allow_trailing=True)
+        except armf.ArmFormatError as exc:
+            raise RmaImportError(str(exc)) from exc
 
     stem = os.path.splitext(os.path.basename(filepath))[0]
     anim_stats: dict[str, Any] = {}
@@ -81,6 +89,9 @@ def _import_single_rma(
         is_rigid=False,
         target_layer=target_layer,
         fallback_dir=os.path.dirname(filepath),
+        combined_assignment=combined_assignment,
+        piece_assignment=piece_assignment,
+        single_mat_cache=single_mat_cache,
     )
 
     stats = {
@@ -143,16 +154,103 @@ def import_files(
     }
     used_layers: dict[str, int] = {}
 
+    create_helpers = bool(opts.get("create_helpers", True))
+    combine_lods = (not create_helpers) and bool(
+        opts.get("combine_lod_subobjects", False)
+    )
+    build_mats = bool(opts.get("build_materials", True))
+    texture_root = str(opts.get("texture_root", ""))
+
+    family_members: dict[tuple[str, str], list[int]] = {}
+    for idx, fp in enumerate(paths):
+        fkey = rmv2_materials.lod_family_key(fp)
+        if fkey is not None:
+            family_members.setdefault(fkey, []).append(idx)
+
+    preloaded: dict[int, armf.ArmFile] = {}
+    file_combined_plan: dict[int, rmv2_materials.LodMaterialAssignment] = {}
+    file_piece_plan: dict[int, rmv2_materials.LodMaterialAssignment] = {}
+    family_single_caches: dict[tuple[str, str], dict[rmv2_materials.SubMaterialKey, Any]] = {}
+
     with backend.undo_block(f"Import {len(paths)} Total War RMA files"):
-        for fp in paths:
+        for fkey, member_indices in family_members.items():
+            if len(member_indices) < 2:
+                continue
+            family_single_caches[fkey] = {}
+            fam_base = rmv2_materials.lod_family_base_name(paths[member_indices[0]])
+            fam_fallback = os.path.dirname(paths[member_indices[0]])
+            for idx in member_indices:
+                fp = paths[idx]
+                with open(fp, "rb") as handle:
+                    data = handle.read()
+                try:
+                    preloaded[idx] = armf.load(data, allow_trailing=True)
+                except armf.ArmFormatError as exc:
+                    raise RmaImportError(f"{os.path.basename(fp)}: {exc}") from exc
+
+            if combine_lods:
+                lod_specs = [
+                    import_arm._collect_arm_combined_spec(
+                        preloaded[idx],
+                        os.path.splitext(os.path.basename(paths[idx]))[0] or "rma_model",
+                        os.path.dirname(paths[idx]),
+                    )
+                    for idx in member_indices
+                ]
+                planned = rmv2_materials.plan_lod_materials(
+                    backend=backend,
+                    lod_entries=lod_specs,
+                    shared_base_name=fam_base,
+                    build_materials=build_mats,
+                    texture_root=texture_root,
+                    default_fallback_dir=fam_fallback,
+                )
+                for idx, asgn in zip(member_indices, planned):
+                    file_combined_plan[idx] = asgn
+            else:
+                piece_items: list[
+                    tuple[int, tuple[str, list[rmv2_materials.SubMaterialEntry]]]
+                ] = []
+                for idx in member_indices:
+                    stem_i = (
+                        os.path.splitext(os.path.basename(paths[idx]))[0] or "rma_model"
+                    )
+                    pspec = import_arm._collect_arm_piece_spec(
+                        preloaded[idx], stem_i, os.path.dirname(paths[idx])
+                    )
+                    if pspec is not None:
+                        piece_items.append((idx, pspec))
+                if piece_items:
+                    planned = rmv2_materials.plan_lod_materials(
+                        backend=backend,
+                        lod_entries=[spec for _i, spec in piece_items],
+                        shared_base_name=fam_base,
+                        build_materials=build_mats,
+                        texture_root=texture_root,
+                        default_fallback_dir=fam_fallback,
+                    )
+                    for (idx, _spec), asgn in zip(piece_items, planned):
+                        file_piece_plan[idx] = asgn
+
+        for idx, fp in enumerate(paths):
             backend.set_selection([])
             base_stem = os.path.splitext(os.path.basename(fp))[0] or "rma_model"
             count = used_layers.get(base_stem, 0) + 1
             used_layers[base_stem] = count
             file_layer = base_stem if count == 1 else f"{base_stem}_{count}"
+            fkey = rmv2_materials.lod_family_key(fp)
 
             root, stats, warns = _import_single_rma(
-                backend, fp, opts, target_layer=file_layer
+                backend,
+                fp,
+                opts,
+                target_layer=file_layer,
+                preloaded_arm=preloaded.get(idx),
+                combined_assignment=file_combined_plan.get(idx),
+                piece_assignment=file_piece_plan.get(idx),
+                single_mat_cache=(
+                    family_single_caches.get(fkey) if fkey is not None else None
+                ),
             )
             if root is not None:
                 all_roots.append(root)

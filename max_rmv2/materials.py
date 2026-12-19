@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+from dataclasses import dataclass
 from typing import Any
 
 from tw_formats import rmv2_format as rf
@@ -54,19 +56,39 @@ def _is_attila_placeholder_texture(pack_path: str) -> bool:
     return stem in _ATTILA_PLACEHOLDER_STEMS
 
 
+def _find_file_ci(candidate: str) -> str | None:
+    """Return `candidate` if present, or a case-insensitive match in its directory."""
+    if os.path.isfile(candidate):
+        return candidate
+    parent = os.path.dirname(candidate)
+    target = os.path.basename(candidate).lower()
+    if not parent or not target or not os.path.isdir(parent):
+        return None
+    try:
+        for entry in os.listdir(parent):
+            if entry.lower() == target:
+                full = os.path.join(parent, entry)
+                if os.path.isfile(full):
+                    return full
+    except OSError:
+        return None
+    return None
+
+
 def _try_texture_candidate(
     candidate: str,
     *,
     texture_type: int = _TT_DIFFUSE,
 ) -> str | None:
-    if os.path.isfile(candidate):
-        return candidate
+    hit = _find_file_ci(candidate)
+    if hit is not None:
+        return hit
     stem, raw_ext = os.path.splitext(candidate)
     if raw_ext or int(texture_type) != _TT_NORMAL:
         for ext in _ALT_EXTENSIONS:
-            alt = stem + ext
-            if os.path.isfile(alt):
-                return alt
+            hit = _find_file_ci(stem + ext)
+            if hit is not None:
+                return hit
     if not raw_ext:
         suffixes = (
             _NORMAL_STEM_SUFFIXES
@@ -75,9 +97,9 @@ def _try_texture_candidate(
         )
         for suffix in suffixes:
             for ext in _ALT_EXTENSIONS:
-                alt = stem + suffix + ext
-                if os.path.isfile(alt):
-                    return alt
+                hit = _find_file_ci(stem + suffix + ext)
+                if hit is not None:
+                    return hit
     elif int(texture_type) in (_TT_DIFFUSE, _TT_BASE_COLOUR):
         # Seasonal diffuse fallback for Attila/Rome II vegetation textures
         # (e.g. foo_diffuse.dds <-> foo_su_diffuse.dds / _sp_ / _au_ / _wi_).
@@ -90,9 +112,9 @@ def _try_texture_candidate(
         if base_stem:
             for suffix in _DIFFUSE_STEM_SUFFIXES:
                 for ext in _ALT_EXTENSIONS:
-                    alt = base_stem + suffix + ext
-                    if os.path.isfile(alt):
-                        return alt
+                    hit = _find_file_ci(base_stem + suffix + ext)
+                    if hit is not None:
+                        return hit
     return None
 
 
@@ -107,18 +129,22 @@ def resolve_texture_path(
     if not pack_path:
         return None
     rel = pack_path.replace("\\", os.sep).replace("/", os.sep).lstrip(os.sep)
+    basename = os.path.basename(rel)
     if texture_root:
-        found = _try_texture_candidate(
-            os.path.join(texture_root, rel), texture_type=texture_type
-        )
-        if found is not None:
-            return found
+        for cand in (
+            os.path.join(texture_root, rel),
+            os.path.join(texture_root, "buildings", "aaa_textures", basename),
+            os.path.join(texture_root, "aaa_textures", basename),
+        ):
+            found = _try_texture_candidate(cand, texture_type=texture_type)
+            if found is not None:
+                return found
     if fallback_dir:
-        basename = os.path.basename(rel)
         species_dir = os.path.basename(os.path.normpath(fallback_dir))
         parent_dir = os.path.dirname(os.path.normpath(fallback_dir))
         search_dirs = [
             fallback_dir,
+            os.path.join(parent_dir, "aaa_textures"),
             os.path.join(parent_dir, "textures", species_dir),
             os.path.join(parent_dir, "textures"),
         ]
@@ -277,3 +303,287 @@ def build_multi_sub_material(
         sub_names=sub_names,
         material_ids=mat_ids,
     )
+
+
+_LOD_TOKEN_RE = re.compile(r"_lod\d+", re.IGNORECASE)
+_TRAILING_LOD_RE = re.compile(r"_lod\d+$", re.IGNORECASE)
+
+
+def strip_lod_tokens(name: str) -> str:
+    """Remove `_lodNN` tokens from a mesh/material name while preserving surrounding segments."""
+    raw = str(name or "")
+    cleaned = _LOD_TOKEN_RE.sub("", raw)
+    cleaned = re.sub(r"__+", "_", cleaned)
+    if cleaned.endswith("_") and not raw.endswith("_"):
+        cleaned = cleaned.rstrip("_")
+    return cleaned or raw
+
+
+def lod_family_key(filepath: str) -> tuple[str, str] | None:
+    """Return `(dir_lower, stem_without_lod_lower)` when a filename ends with `_lodNN`, else None."""
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    m = _TRAILING_LOD_RE.search(stem)
+    if not m or m.start() == 0:
+        return None
+    base = stem[: m.start()]
+    parent = os.path.dirname(os.path.abspath(filepath)).lower()
+    return (parent, base.lower())
+
+
+def lod_family_base_name(filepath: str) -> str:
+    """Return a filename stem with any trailing `_lodNN` suffix removed."""
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    m = _TRAILING_LOD_RE.search(stem)
+    if m and m.start() > 0:
+        return stem[: m.start()]
+    return stem
+
+
+@dataclass(frozen=True)
+class SubMaterialKey:
+    """Exact, assumption-free material & vertex-type identity for one subobject."""
+
+    material_id: int | None
+    vertex_format: int | str
+    shader_name: str
+    alpha_mode: tuple[str, str]
+    render_flag: int
+    textures: tuple[tuple[int, str], ...]
+    texture_flags: tuple[int, ...] = ()
+    identity_name: str = ""
+
+
+def make_sub_material_key(
+    *,
+    material_id: int | None,
+    vertex_format: int | str,
+    shader_name: str = "",
+    raw_alpha_mode: str = "OPAQUE",
+    preview_alpha_mode: str = "OPAQUE",
+    render_flag: int = 0,
+    raw_textures: list[tuple[int, str]] | tuple[tuple[int, str], ...] = (),
+    preview_textures: list[tuple[int, str]] | tuple[tuple[int, str], ...] = (),
+    texture_flags: list[int] | tuple[int, ...] = (),
+    part_name: str = "",
+) -> SubMaterialKey:
+    """Build an exact `SubMaterialKey` without assuming sharing across differing types.
+
+    Two subobjects produce equal keys only when their material type, vertex
+    format, shader, alpha mode, render flags, texture flags, and normalized
+    texture paths all match. When a subobject carries no textures at all (for
+    example VWM skinned parts), its LOD-stripped part name is also included so
+    distinct untextured parts never collide.
+    """
+    norm_raw = {
+        (int(t), str(p).replace("\\", "/").strip().lower())
+        for t, p in raw_textures
+        if str(p).strip()
+    }
+    norm_preview = {
+        (int(t), str(p).replace("\\", "/").strip().lower())
+        for t, p in preview_textures
+        if str(p).strip()
+    }
+    combined_tex = tuple(sorted(norm_raw | norm_preview))
+    ident = "" if combined_tex else strip_lod_tokens(part_name).lower()
+    return SubMaterialKey(
+        material_id=int(material_id) if material_id is not None else None,
+        vertex_format=(
+            int(vertex_format)
+            if isinstance(vertex_format, int) and not isinstance(vertex_format, bool)
+            else str(vertex_format)
+        ),
+        shader_name=str(shader_name or "").strip().lower(),
+        alpha_mode=(
+            str(raw_alpha_mode or "OPAQUE").strip().upper(),
+            str(preview_alpha_mode or "OPAQUE").strip().upper(),
+        ),
+        render_flag=int(render_flag),
+        textures=combined_tex,
+        texture_flags=tuple(int(f) for f in texture_flags),
+        identity_name=ident,
+    )
+
+
+@dataclass(frozen=True)
+class SubMaterialEntry:
+    """One subobject's material specification submitted to `plan_lod_materials`."""
+
+    key: SubMaterialKey
+    name: str
+    preview_textures: list[tuple[int, str]]
+    preview_alpha: str
+    fallback_dir: str = ""
+
+
+@dataclass
+class LodMaterialAssignment:
+    """Resolved material and 1-based Material IDs for one LOD entry."""
+
+    group_index: int
+    material_name: str
+    mat_ids: list[int]
+    material: Any = None
+
+
+def plan_lod_materials(
+    backend: MaxSceneBackend,
+    lod_entries: list[tuple[str, list[SubMaterialEntry]]],
+    *,
+    shared_base_name: str,
+    build_materials: bool = True,
+    texture_root: str = "",
+    prefer_standard_for_scanline: bool = True,
+    default_fallback_dir: str = "",
+) -> list[LodMaterialAssignment]:
+    """Group compatible LODs by shared exact `SubMaterialKey`s and build one material per group.
+
+    LODs within the same object / destruct-level scope are placed into the same
+    connected component if and only if they share at least one identical
+    `SubMaterialKey` (matching material ID, vertex format, shader, alpha mode,
+    render/texture flags, and textures). Within each group:
+
+    - Unique `SubMaterialKey`s receive deterministic 1-based Material IDs in
+      order of first appearance across LODs (most detailed LOD first).
+    - Duplicate sub-materials within a single LOD reuse the same Material ID
+      slot rather than creating duplicate sub-material instances.
+    - A single Multi/Sub-Object material (or a standalone single material when
+      the group has only 1 unique sub-material) is created and assigned to
+      every LOD in the group.
+    - Disjoint LODs (e.g. a tree billboard LOD using `VF_POSITION_UV` +
+      `MAT_TREE_BILLBOARD`, or a building LOD using a different texture atlas /
+      vertex format) remain in separate groups and receive their own unique
+      materials.
+    """
+    n = len(lod_entries)
+    if n == 0:
+        return []
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    first_lod_by_key: dict[SubMaterialKey, int] = {}
+    for lod_idx, (_lod_name, entries) in enumerate(lod_entries):
+        if not entries:
+            continue
+        for entry in entries:
+            prev_idx = first_lod_by_key.get(entry.key)
+            if prev_idx is None:
+                first_lod_by_key[entry.key] = lod_idx
+            else:
+                _union(prev_idx, lod_idx)
+
+    components_by_root: dict[int, list[int]] = {}
+    for lod_idx, (_lod_name, entries) in enumerate(lod_entries):
+        if not entries:
+            continue
+        components_by_root.setdefault(_find(lod_idx), []).append(lod_idx)
+
+    ordered_components = sorted(components_by_root.values(), key=lambda c: c[0])
+    multi_lod_comp_count = sum(1 for c in ordered_components if len(c) > 1)
+    multi_lod_seen = 0
+
+    assignments: list[LodMaterialAssignment | None] = [None] * n
+    clean_base = strip_lod_tokens(shared_base_name) or shared_base_name
+
+    for group_idx, comp in enumerate(ordered_components):
+        is_multi_lod = len(comp) > 1
+        if is_multi_lod:
+            multi_lod_seen += 1
+            if multi_lod_comp_count == 1 or multi_lod_seen == 1:
+                comp_mat_name = clean_base
+            else:
+                comp_mat_name = f"{clean_base}_mat{multi_lod_seen}"
+        else:
+            comp_mat_name = lod_entries[comp[0]][0]
+
+        slot_id_by_key: dict[SubMaterialKey, int] = {}
+        rep_entry_by_key: dict[SubMaterialKey, SubMaterialEntry] = {}
+        ordered_keys: list[SubMaterialKey] = []
+
+        for lod_idx in comp:
+            for entry in lod_entries[lod_idx][1]:
+                if entry.key not in slot_id_by_key:
+                    slot_id_by_key[entry.key] = len(ordered_keys) + 1
+                    rep_entry_by_key[entry.key] = entry
+                    ordered_keys.append(entry.key)
+
+        built_mat: Any = None
+        if build_materials and ordered_keys:
+            sub_mats: list[Any] = []
+            sub_names: list[str] = []
+            mat_ids: list[int] = []
+            used_sub_names: set[str] = set()
+            for key in ordered_keys:
+                slot_id = slot_id_by_key[key]
+                rep = rep_entry_by_key[key]
+                if is_multi_lod:
+                    sname = strip_lod_tokens(rep.name) or f"{comp_mat_name}_mat{slot_id}"
+                    if len(ordered_keys) == 1 and sname.lower() == f"{comp_mat_name}_mat1".lower():
+                        sname = comp_mat_name
+                else:
+                    sname = rep.name
+                if sname.lower() in used_sub_names:
+                    sname = f"{sname}_{slot_id}"
+                used_sub_names.add(sname.lower())
+                sub_mat = build_material(
+                    backend=backend,
+                    name=sname,
+                    textures=rep.preview_textures,
+                    alpha_mode=rep.preview_alpha,
+                    texture_root=texture_root,
+                    prefer_standard_for_scanline=prefer_standard_for_scanline,
+                    fallback_dir=rep.fallback_dir or default_fallback_dir,
+                )
+                sub_mats.append(sub_mat)
+                sub_names.append(sname)
+                mat_ids.append(slot_id)
+
+            if len(sub_mats) == 1:
+                built_mat = sub_mats[0]
+            else:
+                built_mat = backend.create_multi_sub_material(
+                    name=comp_mat_name,
+                    sub_materials=sub_mats,
+                    sub_names=sub_names,
+                    material_ids=mat_ids,
+                )
+
+        for lod_idx in comp:
+            ids = [slot_id_by_key[e.key] for e in lod_entries[lod_idx][1]]
+            assignments[lod_idx] = LodMaterialAssignment(
+                group_index=group_idx,
+                material_name=comp_mat_name,
+                mat_ids=ids,
+                material=built_mat,
+            )
+
+    out: list[LodMaterialAssignment] = []
+    for lod_idx in range(n):
+        asgn = assignments[lod_idx]
+        if asgn is None:
+            out.append(
+                LodMaterialAssignment(
+                    group_index=-1,
+                    material_name=lod_entries[lod_idx][0],
+                    mat_ids=[],
+                    material=None,
+                )
+            )
+        else:
+            out.append(asgn)
+    return out
+

@@ -92,12 +92,106 @@ def _arm_arrays_for_max(
     uv0 = utils.flip_uv_v(arm_mesh.uv0) if n > 0 else None
     uv1 = utils.flip_uv_v(arm_mesh.uv1) if n > 0 and arm_mesh.version >= 3 else None
     colours = (
-        np.clip(arm_mesh.colours, 0.0, 1.0)
+        np.clip(armf.argb_to_rgba(arm_mesh.colours), 0.0, 1.0)
         if n > 0 and arm_mesh.version >= 1
         else None
     )
     normals = mesh_build.prepare_max_normals(arm_mesh.normals) if n > 0 else None
     return pos_max, tris_max, uv0, uv1, colours, normals
+
+
+def _arm_sub_material_entry(
+    arm_mesh: armf.ArmMesh,
+    mat_textures: list[tuple[int, str]],
+    sub_name: str,
+    fallback_dir: str,
+) -> rmv2_materials.SubMaterialEntry:
+    key = rmv2_materials.make_sub_material_key(
+        material_id=None,
+        vertex_format=f"ARM_v{int(arm_mesh.version)}",
+        shader_name="",
+        raw_alpha_mode="OPAQUE",
+        preview_alpha_mode="OPAQUE",
+        render_flag=0,
+        raw_textures=mat_textures,
+        preview_textures=mat_textures,
+        texture_flags=arm_mesh.texture_flags,
+        part_name=sub_name,
+    )
+    return rmv2_materials.SubMaterialEntry(
+        key=key,
+        name=sub_name,
+        preview_textures=mat_textures,
+        preview_alpha="OPAQUE",
+        fallback_dir=fallback_dir,
+    )
+
+
+def _collect_arm_combined_spec(
+    arm: armf.ArmFile,
+    stem: str,
+    fallback_dir: str,
+) -> tuple[str, list[rmv2_materials.SubMaterialEntry]]:
+    piece_plans = scene_layout.plan_building_piece_lod(
+        [""] * len(arm.meshes), stem, lod_index=0, lod_count=1
+    )
+    combinable_entries = [
+        (idx, am)
+        for idx, am in enumerate(arm.meshes)
+        if am.vertex_count > 0 and len(am.indices) >= 3
+    ]
+    combined_name = scene_layout.combined_lod_name(stem, 0, 1)
+    entries: list[rmv2_materials.SubMaterialEntry] = []
+    for sub_idx, (orig_idx, arm_mesh) in enumerate(combinable_entries):
+        plan = piece_plans[orig_idx]
+        sub_name = (
+            str(plan["name"])
+            if plan is not None
+            else f"{combined_name}_mat{sub_idx + 1}"
+        )
+        _tex, _settings, mat_textures = _arm_textures_and_settings(
+            arm_mesh,
+            name=sub_name,
+            layer_name=None,
+            is_first=(orig_idx == 0),
+            bounding_box=arm.bounding_box,
+        )
+        entries.append(
+            _arm_sub_material_entry(arm_mesh, mat_textures, sub_name, fallback_dir)
+        )
+    return combined_name, entries
+
+
+def _collect_arm_piece_spec(
+    arm: armf.ArmFile,
+    stem: str,
+    fallback_dir: str,
+) -> tuple[str, list[rmv2_materials.SubMaterialEntry]] | None:
+    piece_plans = scene_layout.plan_building_piece_lod(
+        [""] * len(arm.meshes), stem, lod_index=0, lod_count=1
+    )
+    if (
+        not piece_plans
+        or piece_plans[0] is None
+        or int(piece_plans[0]["group_size"]) <= 1
+    ):
+        return None
+    entries: list[rmv2_materials.SubMaterialEntry] = []
+    for idx, arm_mesh in enumerate(arm.meshes):
+        plan = piece_plans[idx]
+        assert plan is not None
+        sub_name = str(plan["name"])
+        _tex, _settings, mat_textures = _arm_textures_and_settings(
+            arm_mesh,
+            name=sub_name,
+            layer_name=None,
+            is_first=(idx == 0),
+            bounding_box=arm.bounding_box,
+        )
+        entries.append(
+            _arm_sub_material_entry(arm_mesh, mat_textures, sub_name, fallback_dir)
+        )
+    return str(piece_plans[0]["group_base_name"]), entries
 
 
 def build_arm_mesh_node(
@@ -116,12 +210,21 @@ def build_arm_mesh_node(
     face_mat_ids: np.ndarray | None = None,
     assigned_material: Any | None = None,
     fallback_dir: str = "",
+    single_mat_cache: dict[rmv2_materials.SubMaterialKey, Any] | None = None,
 ) -> Any:
     """Create a 3ds Max Editable_Mesh (or Editable_Poly) for one decoded `ArmMesh`."""
     del container
     opts = dict(options or {})
     pos_max, tris_max, uv0, uv1, colours, normals = _arm_arrays_for_max(
         arm_mesh, name=name, scale=scale
+    )
+
+    create_sgs = bool(opts.get("create_smoothing_groups", True))
+    explicit_normals = bool(opts.get("import_explicit_normals", True))
+    sg_arr = (
+        None
+        if create_sgs
+        else np.zeros((len(tris_max),), dtype=np.uint32)
     )
 
     world_mat4 = np.eye(4, dtype=np.float64)
@@ -133,6 +236,8 @@ def build_arm_mesh_node(
         uv1=uv1,
         colours=colours,
         normals=normals,
+        smoothing_groups=sg_arr,
+        apply_explicit_normals=explicit_normals,
         import_as_editable_poly=bool(opts.get("import_as_editable_poly", False)),
         face_mat_ids=face_mat_ids,
         world_mat4=world_mat4,
@@ -161,14 +266,30 @@ def build_arm_mesh_node(
         if assigned_material is not None:
             backend.assign_material(node, assigned_material)
         else:
-            pbr = rmv2_materials.build_material(
-                backend=backend,
-                name=name,
-                textures=mat_textures,
-                alpha_mode="OPAQUE",
-                texture_root=str(opts.get("texture_root", "")),
-                fallback_dir=fallback_dir,
-            )
+            pbr = None
+            entry_key = None
+            if single_mat_cache is not None:
+                entry = _arm_sub_material_entry(
+                    arm_mesh, mat_textures, name, fallback_dir
+                )
+                entry_key = entry.key
+                pbr = single_mat_cache.get(entry_key)
+            if pbr is None:
+                mat_name = (
+                    rmv2_materials.strip_lod_tokens(name)
+                    if single_mat_cache is not None
+                    else name
+                )
+                pbr = rmv2_materials.build_material(
+                    backend=backend,
+                    name=mat_name,
+                    textures=mat_textures,
+                    alpha_mode="OPAQUE",
+                    texture_root=str(opts.get("texture_root", "")),
+                    fallback_dir=fallback_dir,
+                )
+                if single_mat_cache is not None and entry_key is not None:
+                    single_mat_cache[entry_key] = pbr
             backend.assign_material(node, pbr)
 
     return node
@@ -184,6 +305,9 @@ def _import_single_arm(
     is_rigid: bool | None = None,
     target_layer: str | None = None,
     fallback_dir: str = "",
+    combined_assignment: rmv2_materials.LodMaterialAssignment | None = None,
+    piece_assignment: rmv2_materials.LodMaterialAssignment | None = None,
+    single_mat_cache: dict[rmv2_materials.SubMaterialKey, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     opts = dict(options or {})
     warn_list = warnings if warnings is not None else []
@@ -191,6 +315,8 @@ def _import_single_arm(
     combine_lods = (not create_helpers) and bool(
         opts.get("combine_lod_subobjects", False)
     )
+    build_mats = bool(opts.get("build_materials", True))
+    texture_root = str(opts.get("texture_root", ""))
     explicit_layer = (target_layer or "").strip() or None
     root_layer_name = explicit_layer or stem
 
@@ -262,15 +388,30 @@ def _import_single_arm(
         combined_name = scene_layout.combined_lod_name(stem, 0, 1)
 
         if combinable_entries:
+            asgn = combined_assignment
+            if asgn is None:
+                c_name, c_entries = _collect_arm_combined_spec(arm, stem, fallback_dir)
+                asgn = rmv2_materials.plan_lod_materials(
+                    backend=backend,
+                    lod_entries=[(c_name, c_entries)],
+                    shared_base_name=rmv2_materials.strip_lod_tokens(stem) or stem,
+                    build_materials=build_mats,
+                    texture_root=texture_root,
+                    default_fallback_dir=fallback_dir,
+                )[0]
+
             parts: list[dict[str, Any]] = []
-            sub_specs: list[tuple[int, str, list[tuple[int, str]], str]] = []
             for sub_idx, (orig_idx, arm_mesh) in enumerate(combinable_entries):
-                mat_id = sub_idx + 1
+                mat_id = (
+                    asgn.mat_ids[sub_idx]
+                    if sub_idx < len(asgn.mat_ids)
+                    else (sub_idx + 1)
+                )
                 plan = piece_plans[orig_idx]
                 sub_name = (
                     str(plan["name"])
                     if plan is not None
-                    else f"{combined_name}_mat{mat_id}"
+                    else f"{combined_name}_mat{sub_idx + 1}"
                 )
                 pos_max, tris_max, uv0, uv1, colours, normals = _arm_arrays_for_max(
                     arm_mesh, name=sub_name, scale=scale
@@ -292,7 +433,7 @@ def _import_single_arm(
                             normals.astype(np.float64) @ bone_world[:3, :3].T
                         ).astype(np.float32)
 
-                _tex, settings, mat_textures = _arm_textures_and_settings(
+                _tex, settings, _mat_textures = _arm_textures_and_settings(
                     arm_mesh,
                     name=sub_name,
                     layer_name=node_layer,
@@ -311,7 +452,6 @@ def _import_single_arm(
                         "mat_id": mat_id,
                     }
                 )
-                sub_specs.append((mat_id, sub_name, mat_textures, "OPAQUE"))
                 total_verts += int(arm_mesh.vertex_count)
                 total_tris += len(tris_max)
 
@@ -321,6 +461,8 @@ def _import_single_arm(
                 parts,
                 parent=None,
                 layer_name=node_layer,
+                create_smoothing_groups=bool(opts.get("create_smoothing_groups", True)),
+                import_explicit_normals=bool(opts.get("import_explicit_normals", True)),
                 import_as_editable_poly=bool(opts.get("import_as_editable_poly", False)),
             )
             if (
@@ -331,15 +473,8 @@ def _import_single_arm(
                 skeleton.attach_rigid_to_bone(
                     backend, node, bone_nodes[int(arm.meshes[0].bone_index)]
                 )
-            if opts.get("build_materials", True):
-                mat = rmv2_materials.build_multi_sub_material(
-                    backend=backend,
-                    name=combined_name,
-                    sub_specs=sub_specs,
-                    texture_root=str(opts.get("texture_root", "")),
-                    fallback_dir=fallback_dir,
-                )
-                backend.assign_material(node, mat)
+            if build_mats and asgn.material is not None:
+                backend.assign_material(node, asgn.material)
 
             created_nodes.append(node)
             meshes_created += 1
@@ -360,6 +495,7 @@ def _import_single_arm(
                 options=opts,
                 bone_nodes=bone_nodes,
                 fallback_dir=fallback_dir,
+                single_mat_cache=single_mat_cache,
             )
             created_nodes.append(node)
             total_verts += int(arm_mesh.vertex_count)
@@ -367,41 +503,47 @@ def _import_single_arm(
             meshes_created += 1
     else:
         shared_multi_mat: Any | None = None
-        if (
+        piece_mat_ids: list[int] | None = None
+        if piece_assignment is not None:
+            shared_multi_mat = piece_assignment.material
+            piece_mat_ids = piece_assignment.mat_ids
+        elif (
             piece_plans
             and piece_plans[0] is not None
             and int(piece_plans[0]["group_size"]) > 1
-            and opts.get("build_materials", True)
         ):
-            sub_specs = []
-            for idx, arm_mesh in enumerate(arm.meshes):
-                plan = piece_plans[idx]
-                assert plan is not None
-                _tex, _settings, mat_textures = _arm_textures_and_settings(
-                    arm_mesh,
-                    name=str(plan["name"]),
-                    layer_name=node_layer,
-                    is_first=(idx == 0),
-                    bounding_box=arm.bounding_box,
-                )
-                sub_specs.append(
-                    (int(plan["mat_id"]), str(plan["name"]), mat_textures, "OPAQUE")
-                )
-            shared_multi_mat = rmv2_materials.build_multi_sub_material(
-                backend=backend,
-                name=str(piece_plans[0]["group_base_name"]),
-                sub_specs=sub_specs,
-                texture_root=str(opts.get("texture_root", "")),
-                fallback_dir=fallback_dir,
-            )
+            p_spec = _collect_arm_piece_spec(arm, stem, fallback_dir)
+            if p_spec is not None:
+                p_asgn = rmv2_materials.plan_lod_materials(
+                    backend=backend,
+                    lod_entries=[p_spec],
+                    shared_base_name=(
+                        rmv2_materials.strip_lod_tokens(p_spec[0]) or p_spec[0]
+                    ),
+                    build_materials=build_mats,
+                    texture_root=texture_root,
+                    default_fallback_dir=fallback_dir,
+                )[0]
+                shared_multi_mat = p_asgn.material
+                piece_mat_ids = p_asgn.mat_ids
 
         for idx, arm_mesh in enumerate(arm.meshes):
             plan = piece_plans[idx]
             part_name = str(plan["name"]) if plan is not None else f"{stem}_{idx}"
             nf = len(arm_mesh.indices) // 3
+            resolved_mid = (
+                piece_mat_ids[idx]
+                if (piece_mat_ids is not None and idx < len(piece_mat_ids))
+                else (int(plan["mat_id"]) if plan is not None else None)
+            )
             face_mat_ids = (
-                np.full((nf,), int(plan["mat_id"]), dtype=np.int32)
-                if plan is not None and int(plan["group_size"]) > 1 and nf > 0
+                np.full((nf,), resolved_mid, dtype=np.int32)
+                if (
+                    resolved_mid is not None
+                    and plan is not None
+                    and int(plan["group_size"]) > 1
+                    and nf > 0
+                )
                 else None
             )
             node = build_arm_mesh_node(
@@ -419,6 +561,7 @@ def _import_single_arm(
                 face_mat_ids=face_mat_ids,
                 assigned_material=shared_multi_mat,
                 fallback_dir=fallback_dir,
+                single_mat_cache=single_mat_cache,
             )
             created_nodes.append(node)
             total_verts += int(arm_mesh.vertex_count)
@@ -500,7 +643,12 @@ def import_files(
     filepaths: list[str] | tuple[str, ...],
     options: dict[str, Any] | None = None,
 ) -> tuple[list[Any], dict[str, Any], list[str]]:
-    """Import one or more `.animatable_rigid_model` / `.rigid_model` files into 3ds Max."""
+    """Import one or more `.animatable_rigid_model` / `.rigid_model` files into 3ds Max.
+
+    Companion `_lodNN` files sharing the same building piece / destruct-level
+    stem share a single material plan so LODs with matching material & vertex
+    types reuse one Multi/Sub-Object (or standalone) material.
+    """
     if backend is None:
         backend = get_default_backend()
     paths = [str(p).strip() for p in filepaths if str(p).strip()]
@@ -527,19 +675,90 @@ def import_files(
     }
     used_layers: dict[str, int] = {}
 
-    with backend.undo_block(f"Import {len(paths)} Total War ARM/Rigid files"):
-        for fp in paths:
-            with open(fp, "rb") as handle:
-                data = handle.read()
-            try:
-                arm = armf.load(data, allow_trailing=False)
-            except armf.ArmFormatError as exc:
-                raise ArmImportError(f"{os.path.basename(fp)}: {exc}") from exc
+    create_helpers = bool(opts.get("create_helpers", True))
+    combine_lods = (not create_helpers) and bool(
+        opts.get("combine_lod_subobjects", False)
+    )
+    build_mats = bool(opts.get("build_materials", True))
+    texture_root = str(opts.get("texture_root", ""))
 
+    family_members: dict[tuple[str, str], list[int]] = {}
+    for idx, fp in enumerate(paths):
+        fkey = rmv2_materials.lod_family_key(fp)
+        if fkey is not None:
+            family_members.setdefault(fkey, []).append(idx)
+
+    loaded_arms: list[armf.ArmFile] = []
+    for fp in paths:
+        with open(fp, "rb") as handle:
+            data = handle.read()
+        try:
+            loaded_arms.append(armf.load(data, allow_trailing=False))
+        except armf.ArmFormatError as exc:
+            raise ArmImportError(f"{os.path.basename(fp)}: {exc}") from exc
+
+    file_combined_plan: dict[int, rmv2_materials.LodMaterialAssignment] = {}
+    file_piece_plan: dict[int, rmv2_materials.LodMaterialAssignment] = {}
+    family_single_caches: dict[tuple[str, str], dict[rmv2_materials.SubMaterialKey, Any]] = {}
+
+    with backend.undo_block(f"Import {len(paths)} Total War ARM/Rigid files"):
+        for fkey, member_indices in family_members.items():
+            if len(member_indices) < 2:
+                continue
+            family_single_caches[fkey] = {}
+            fam_base = rmv2_materials.lod_family_base_name(paths[member_indices[0]])
+            fam_fallback = os.path.dirname(paths[member_indices[0]])
+
+            if combine_lods:
+                lod_specs = [
+                    _collect_arm_combined_spec(
+                        loaded_arms[idx],
+                        os.path.splitext(os.path.basename(paths[idx]))[0] or "arm_model",
+                        os.path.dirname(paths[idx]),
+                    )
+                    for idx in member_indices
+                ]
+                planned = rmv2_materials.plan_lod_materials(
+                    backend=backend,
+                    lod_entries=lod_specs,
+                    shared_base_name=fam_base,
+                    build_materials=build_mats,
+                    texture_root=texture_root,
+                    default_fallback_dir=fam_fallback,
+                )
+                for idx, asgn in zip(member_indices, planned):
+                    file_combined_plan[idx] = asgn
+            else:
+                piece_items: list[
+                    tuple[int, tuple[str, list[rmv2_materials.SubMaterialEntry]]]
+                ] = []
+                for idx in member_indices:
+                    stem_i = (
+                        os.path.splitext(os.path.basename(paths[idx]))[0] or "arm_model"
+                    )
+                    pspec = _collect_arm_piece_spec(
+                        loaded_arms[idx], stem_i, os.path.dirname(paths[idx])
+                    )
+                    if pspec is not None:
+                        piece_items.append((idx, pspec))
+                if piece_items:
+                    planned = rmv2_materials.plan_lod_materials(
+                        backend=backend,
+                        lod_entries=[spec for _i, spec in piece_items],
+                        shared_base_name=fam_base,
+                        build_materials=build_mats,
+                        texture_root=texture_root,
+                        default_fallback_dir=fam_fallback,
+                    )
+                    for (idx, _spec), asgn in zip(piece_items, planned):
+                        file_piece_plan[idx] = asgn
+
+        for idx, (fp, arm) in enumerate(zip(paths, loaded_arms)):
             base_stem = os.path.splitext(os.path.basename(fp))[0] or "arm_model"
             count = used_layers.get(base_stem, 0) + 1
             used_layers[base_stem] = count
             file_layer = base_stem if count == 1 else f"{base_stem}_{count}"
+            fkey = rmv2_materials.lod_family_key(fp)
 
             ext = os.path.splitext(fp)[1].lower()
             is_rigid: bool | None = True if ext == ".rigid_model" else None
@@ -553,6 +772,11 @@ def import_files(
                 is_rigid=is_rigid,
                 target_layer=file_layer,
                 fallback_dir=os.path.dirname(fp),
+                combined_assignment=file_combined_plan.get(idx),
+                piece_assignment=file_piece_plan.get(idx),
+                single_mat_cache=(
+                    family_single_caches.get(fkey) if fkey is not None else None
+                ),
             )
             if root is not None:
                 all_roots.append(root)

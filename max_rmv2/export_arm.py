@@ -93,6 +93,15 @@ def build_arm_mesh(
     if extracted is None:
         return None
 
+    # Unpainted 3ds Max meshes have no colour channel; default to opaque white
+    # rather than extract_mesh_arrays' black (0,0,0,1) so shaders multiplying
+    # diffuse by vertex colour do not darken the exported model.
+    weld_colours = (
+        extracted["colours"]
+        if extracted.get("has_colours", True)
+        else np.ones((int(extracted["nl"]), 4), dtype=np.float32)
+    )
+
     welded = export_rmv2.weld_loops(
         extracted["loop_vidx"],
         extracted["tri_loops"],
@@ -101,7 +110,7 @@ def build_arm_mesh(
         extracted["binormals_g"],
         extracted["uv0_g"],
         extracted["uv1_g"],
-        extracted["colours"],
+        weld_colours,
         extracted["mirrored"],
         quantize_half_uv=False,
         max_vertices=None,
@@ -135,7 +144,7 @@ def build_arm_mesh(
         uv1=welded["uv1"],
         tangents=welded["tangents"],
         binormals=welded["binormals"],
-        colours=welded["colours"],
+        colours=armf.rgba_to_argb(welded["colours"]),
         indices=welded["tris"].ravel().astype(np.uint32),
     )
 

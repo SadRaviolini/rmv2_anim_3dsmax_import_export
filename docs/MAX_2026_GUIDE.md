@@ -4,7 +4,8 @@ A Python / PySide6 / NumPy plugin for Autodesk **3ds Max 2025 / 2026** that impo
 
 - **`.rigid_model_v2` / `.tree_mesh` / `.collision`**: versions `v0–v3` (Shogun 2 models, vegetation/trees & companion `.collision`, ground-clutter grass shader / Rome II 3D UI) and `v5–v8` (Rome II, Attila, Thrones of Britannia, Three Kingdoms, Troy, Warhammer I–III, Pharaoh)
 - **`.anim`**: versions `v0` (headerless Shogun 2 / Empire / Napoleon), `v1` (Shogun 2 / Empire / Napoleon), and `v4–v8` (Rome II through Warhammer III)
-- **`.animatable_rigid_model` & `.rigid_model`** (`v0–v5`): Empire, Napoleon, and Shogun 2 rigid props & jointed siege/ship assemblies
+- **`.animatable_rigid_model` & `.rigid_model`** (`v0–v5`): Empire, Napoleon, and Shogun 2 rigid props, buildings & jointed siege/ship assemblies (with proper ARGB <-> RGBA vertex colour mapping and `buildings/aaa_textures/` preview resolution)
+- **`.windows_model`** (`v1–v5`, vanilla `v4/v5`): Empire, Napoleon, and Shogun 2 building window/door sub-object containers (preserving exact part names like `windowa01_mat_0` / `doora01_mat_0`, ARGB vertex colours, UV0/UV1, texture slots, shader parameters, and overall AABB footer)
 - **`.variant_part_mesh`** (`v0, v2, v3`): Shogun 2 skinned unit parts, rigid LODs, and named prop libraries
 - **`.variant_weighted_mesh`** (`v0, v1`): Empire and Napoleon multi-influence unit parts (with companion `_lodN` discovery/merging, variant hiding, and rigid ARM attachments)
 - **`.rigid_model_animation`**: combined ARM meshes plus embedded headerless `.anim` clip
@@ -23,10 +24,18 @@ Total War binary formats store positions and animation translations in **metres*
 
 ## Normals & 3ds Max Smoothing Groups
 
-- Imported `.rigid_model_v2` (and legacy `.animatable_rigid_model` / `.rigid_model` / `.variant_part_mesh` / `.variant_weighted_mesh`) meshes automatically receive both **32-bit 3ds Max smoothing groups** and **explicit vertex normals** (`MeshNormalSpec` baked via `Edit_Normals`).
+- Imported `.rigid_model_v2` (and legacy `.animatable_rigid_model` / `.rigid_model` / `.windows_model` / `.variant_part_mesh` / `.variant_weighted_mesh` / `.rigid_model_animation`) meshes automatically receive both **32-bit 3ds Max smoothing groups** and **explicit vertex normals** (`MeshNormalSpec` baked via `Edit_Normals`).
 - The smoothing-group solver welds coincident vertices across split UV seams and hard edges (independently of scene unit scale), separates hard creases and double-sided cards, assigns multi-bit masks on partial-crease slit islands, and falls back to geometric dihedral angles when a vertex format carries no normals (such as `VF_POSITION16`).
-- By default meshes import as `Editable_Mesh` (preserving both smoothing groups and explicit vertex normals verbatim). Enable **Import as Editable Poly** in any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA`) to convert imported meshes cleanly to `Editable_Poly` after baking smoothing groups and explicit normals.
+- By default meshes import as `Editable_Mesh` (preserving both smoothing groups and explicit vertex normals verbatim). Enable **Import as Editable Poly** in any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `WINDOWS`, `VMPF`, `VWM`, or `RMA`) to convert imported meshes cleanly to `Editable_Poly` after baking smoothing groups and explicit normals.
 - When material creation is enabled, imported meshes and shader previews automatically create **Standard (Legacy)** (`Standardmaterial`) materials when the active 3ds Max renderer is **Scanline**, or `PhysicalMaterial` for Arnold and other renderers.
+
+---
+
+## Legacy `.windows_model` & `.rigid_model` Building Support (Empire / Napoleon / Shogun 2)
+
+- **`.windows_model` Full Roundtrip (`v1–v5`, vanilla `v4/v5`)**: Parses and writes the exact binary layout (`u32 part_count`, `u32`-length-prefixed UTF-16LE part names such as `windowa01_mat_0` and `doora01_mat_0`, `0x12345678` ARM object bodies with no bone index, and a 24-byte overall AABB footer). Part names are preserved both on scene nodes and in `MeshSettings` metadata so edited window/door meshes re-export under their exact engine names.
+- **On-Disk ARGB Vertex Colour Mapping**: `.rigid_model`, `.animatable_rigid_model`, `.rigid_model_animation`, and `.windows_model` store per-vertex float4 colours on disk in **ARGB** `[A, R, G, B]` order (verified across painted Napoleon boulders, buildings, and destruction animations). The 3ds Max importers convert ARGB -> RGBA into map channel `0` (Vertex Color RGB) and channel `-2` (Vertex Alpha), and exporters convert RGBA -> ARGB back on save (defaulting unpainted scratch meshes to opaque white `(1, 1, 1, 1)` rather than black).
+- **Napoleon Building Texture Resolution**: Viewport material previews automatically search sibling `../aaa_textures/` (and `<Texture Root>/buildings/aaa_textures/`) with case-insensitive DDS stem matching so bare texture names like `Eastern_European_farmhouse_windows_diffuse` resolve cleanly.
 
 ---
 
@@ -68,11 +77,11 @@ Total War binary formats store positions and animation translations in **metres*
 
 ## Import Workflow, Persistent Dialogs, Helpers & Multi-File Import
 
-- **Persistent Import Settings**: All import dialogs (`RMV2`, `Anim`, `ARM`/`RIGID`, `VMPF`, `VWM`, `RMA`) automatically remember their last-used checkbox, dropdown, scale, directory, and texture root options across close/reopen and 3ds Max restarts via `QSettings`.
-- **Disable Helper Hierarchy Objects**: Uncheck **Create Helper hierarchy objects (Root / LOD Dummies)** on any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, `RMA`) to skip creating Dummy helpers and per-LOD layers—meshes/polys are imported directly onto the **currently active layer** (with coarser LOD nodes hidden instead of layers).
-- **Combine LOD Subobjects (`_lod0X` + Multi/Sub-Object Material)**: When Helper creation is disabled in the `RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA` importers, enable **Combine LOD subobjects into one mesh/poly per LOD** to merge each LOD's subobjects into a single `Editable_Mesh` or `Editable_Poly` named `<SourceFileStem>_lod01`, `<SourceFileStem>_lod02`, ... (1-based) with ascending per-element 1-based **Material IDs** and an assigned **Multi/Sub-Object** (`Multimaterial`) material when material creation is enabled.
-- **Building Piece Letter Naming & Multi/Sub-Object Materials (`RMV2` / `RMV1` / `ARM` / `RMA`)**: When multiple building subobjects share a piece and destruction level within the same LOD (e.g. `_piece01_destruct01_lod01_0`, `_piece01_destruct01_lod01_1`, ... or multiple `piece01_destruct01` submeshes in a single LOD), each piece is automatically renamed with an alphabetic suffix (`piece01a`, `piece01b`, `piece01c`, ...), assigned ascending 1-based face **Material IDs** (`1`, `2`, `3`, ...), and linked to a shared **Multi/Sub-Object** material—even when **Combine LOD subobjects** is disabled and pieces remain separate scene nodes.
-- **Multi-File Import Across Formats**: Select multiple files at once (separated by `;` or multi-selected in Browse) in `RMV2`, `ARM`/`RIGID`, `VMPF`, `VWM`, or `RMA` import dialogs to import every model onto its own separate layer (nesting per-LOD sub-layers underneath when Helper hierarchy creation is enabled).
+- **Persistent Import Settings**: All import dialogs (`RMV2`, `Anim`, `ARM`/`RIGID`, `WINDOWS`, `VMPF`, `VWM`, `RMA`) automatically remember their last-used checkbox, dropdown, scale, directory, and texture root options across close/reopen and 3ds Max restarts via `QSettings`.
+- **Disable Helper Hierarchy Objects**: Uncheck **Create Helper hierarchy objects (Root / LOD Dummies)** on any mesh import dialog (`RMV2`, `ARM`/`RIGID`, `WINDOWS`, `VMPF`, `VWM`, `RMA`) to skip creating Dummy helpers and per-LOD layers—meshes/polys are imported directly onto the **currently active layer** (with coarser LOD nodes hidden instead of layers).
+- **Combine LOD Subobjects (`_lod0X` + Shared Multi/Sub-Object Material)**: When Helper creation is disabled in the `RMV2`, `ARM`/`RIGID`, `WINDOWS`, `VMPF`, `VWM`, or `RMA` importers, enable **Combine LOD subobjects into one mesh/poly per LOD** to merge each LOD's subobjects into a single `Editable_Mesh` or `Editable_Poly` named `<SourceFileStem>_lod01`, `<SourceFileStem>_lod02`, ... (1-based) with consistent 1-based **Material IDs**. When material creation is enabled, LODs within the same object or building destruction level whose sub-materials match on exact material ID, vertex format, shader, alpha mode, render/texture flags, and texture paths share a single **Multi/Sub-Object** (`Multimaterial`) (or standalone material when only one unique sub-material exists) with remapped Material IDs; LODs with distinct mesh/vertex types or disjoint materials (such as tree billboard LODs or baked LOD atlases) still receive their own unique materials.
+- **Building Piece Letter Naming & Multi/Sub-Object Materials (`RMV2` / `RMV1` / `ARM` / `RMA`)**: When multiple building subobjects share a piece and destruction level within the same LOD (e.g. `_piece01_destruct01_lod01_0`, `_piece01_destruct01_lod01_1`, ... or multiple `piece01_destruct01` submeshes in a single LOD), each piece is automatically renamed with an alphabetic suffix (`piece01a`, `piece01b`, `piece01c`, ...), assigned consistent 1-based face **Material IDs**, and linked to a shared **Multi/Sub-Object** material—including across companion `_lodNN` files of the same building destruction level whenever material & vertex types match, even when **Combine LOD subobjects** is disabled.
+- **Multi-File Import Across Formats**: Select multiple files at once (separated by `;` or multi-selected in Browse) in `RMV2`, `ARM`/`RIGID`, `WINDOWS`, `VMPF`, `VWM`, or `RMA` import dialogs to import every model onto its own separate layer (nesting per-LOD sub-layers underneath when Helper hierarchy creation is enabled).
 
 ---
 
@@ -125,15 +134,16 @@ On startup, `Contents/Post-Start-Up_Scripts/TotalWarRMV2_Startup.ms` registers a
 - **Import / Export `.anim...`** (`TW_ImportAnim`, `TW_ExportAnim`)
 - **Pre-Rome 2 (Shogun 2 / Napoleon / Empire)** submenu:
   - **Import / Export ARM / Rigid Model...** (`TW_ImportARM`, `TW_ExportARM`)
+  - **Import / Export `.windows_model...`** (`TW_ImportWindowsModel`, `TW_ExportWindowsModel`)
   - **Import / Export `.variant_part_mesh...`** (`TW_ImportVMPF`, `TW_ExportVMPF`)
   - **Import / Export `.variant_weighted_mesh...`** (`TW_ImportVWM`, `TW_ExportVWM`)
   - **Import / Export `.rigid_model_animation...`** (`TW_ImportRMA`, `TW_ExportRMA`)
 
-All 14 MacroScripts carry hover tooltips and are exposed under **Customize -> Customize User Interface** in the **`Total War`** category.
+All 16 MacroScripts carry hover tooltips and are exposed under **Customize -> Customize User Interface** in the **`Total War`** category.
 
 ### Tool Panel Tabs (with Hover Tooltips Everywhere)
 
 1. **Import / Export**: Live **Scene Units** readout, launch buttons for modern RMV2/Anim and Pre-Rome 2 formats, batch export, and operation log.
-2. **Model & LODs**: Select **Container Format** (`RMV2`, `ARM`, `RIGID`, `VMPF`, `VWM`) and format version; capability-driven fields adapt automatically (Root Material Names for VMPF v3, Root Shader Parameters for VMPF/VWM, Skeleton Name, Attachment Points, and interactive LOD table).
-3. **Mesh & Textures**: Capability-driven mesh metadata (`vertex_format`, `material_id`, `alpha_mode`, `render_flag`, `shader_name`, `texture_directory`, `filters`, `matrix_index`, VMPF part material names, ARM v4+ / VWM attachment shader parameters), **Copy Settings to Selected**, texture slots editor, and viewport preview material builder (`Standard (Legacy)` when Scanline is active, `PhysicalMaterial` on Arnold/other renderers).
+2. **Model & LODs**: Select **Container Format** (`RMV2`, `ARM`, `RIGID`, `WINDOWS`, `VMPF`, `VWM`) and format version; capability-driven fields adapt automatically (Root Material Names for VMPF v3, Root Shader Parameters for VMPF/VWM, Skeleton Name, Attachment Points, and interactive LOD table).
+3. **Mesh & Textures**: Capability-driven mesh metadata (`vertex_format`, `material_id`, `alpha_mode`, `render_flag`, `shader_name`, `texture_directory`, `filters`, `matrix_index`, VMPF part material names, ARM v4+ / Windows Model / VWM attachment shader parameters), **Copy Settings to Selected**, texture slots editor, and viewport preview material builder (`Standard (Legacy)` when Scanline is active, `PhysicalMaterial` on Arnold/other renderers).
 4. **Skeleton & Settings**: Edit `.anim` skeleton metadata (`anim_version` `v0–v8`, `header_type`, `anim_fps`, `flags`, preserved `events` summary), configure persisted **Auto-convert Units**, **Texture Root Directory**, and **Default Scale** via `QSettings`, and verify runtime dependencies.

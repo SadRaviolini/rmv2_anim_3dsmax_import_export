@@ -167,3 +167,27 @@ macroScript TW_ExportRMA
         python.execute "import max_rmv2.startup as _tw_s; _tw_s.run_export_rma()"
     )
 )
+
+macroScript TW_ImportWindowsModel
+    category:"Total War"
+    buttonText:"Import .windows_model..."
+    toolTip:"Import an Empire / Napoleon / Shogun 2 building .windows_model file (named window/door sub-objects)"
+(
+    on execute do
+    (
+        if (TotalWarRMV2_EnsurePythonPath != undefined) do TotalWarRMV2_EnsurePythonPath()
+        python.execute "import max_rmv2.startup as _tw_s; _tw_s.run_import_windows_model()"
+    )
+)
+
+macroScript TW_ExportWindowsModel
+    category:"Total War"
+    buttonText:"Export .windows_model..."
+    toolTip:"Export named window/door building meshes to an Empire / Napoleon / Shogun 2 .windows_model file"
+(
+    on execute do
+    (
+        if (TotalWarRMV2_EnsurePythonPath != undefined) do TotalWarRMV2_EnsurePythonPath()
+        python.execute "import max_rmv2.startup as _tw_s; _tw_s.run_export_windows_model()"
+    )
+)

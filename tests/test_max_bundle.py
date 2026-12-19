@@ -72,13 +72,15 @@ def test_build_bundle_structure_and_manifest(tmp_path: Path) -> None:
         "TW_ExportVWM",
         "TW_ImportRMA",
         "TW_ExportRMA",
+        "TW_ImportWindowsModel",
+        "TW_ExportWindowsModel",
     )
-    assert len(expected_macros) == 14
+    assert len(expected_macros) == 16
     for macro in expected_macros:
         assert f"macroScript {macro}" in mcr_text
     macro_blocks = re.split(r"(?=macroScript\s+)", mcr_text)
     found_blocks = [b for b in macro_blocks if b.strip().startswith("macroScript ")]
-    assert len(found_blocks) == 14
+    assert len(found_blocks) == 16
     for block in found_blocks:
         m_tip = re.search(r'toolTip:"([^"]+)"', block)
         assert m_tip is not None and m_tip.group(1).strip(), f"Missing toolTip in:\n{block}"
@@ -92,6 +94,8 @@ def test_build_bundle_structure_and_manifest(tmp_path: Path) -> None:
     assert "Pre-Rome 2" in startup_ms
     assert "TW_ImportARM" in startup_ms
     assert "TW_ExportRMA" in startup_ms
+    assert "TW_ImportWindowsModel" in startup_ms
+    assert "TW_ExportWindowsModel" in startup_ms
     assert "global fn " not in startup_ms
     assert "return()" not in startup_ms
 
@@ -116,7 +120,8 @@ def test_bundle_python_importable_isolated(tmp_path: Path) -> None:
                 f"sys.path.insert(0, {str(py_dir)!r}); "
                 "import tw_formats, max_rmv2, max_rmv2.startup; "
                 "from max_rmv2 import capabilities, import_arm, export_arm, "
-                "import_vmpf, export_vmpf, import_vwm, export_vwm, import_rma, export_rma; "
+                "import_vmpf, export_vmpf, import_vwm, export_vwm, import_rma, export_rma, "
+                "import_windows_model, export_windows_model; "
                 "ok, _ = max_rmv2.startup.check_runtime_dependencies(); "
                 "assert ok"
             ),
@@ -140,3 +145,4 @@ def test_bundle_python_importable_isolated(tmp_path: Path) -> None:
     assert f"{BUNDLE_NAME}/Contents/Python/max_rmv2/startup.py" in names
     assert f"{BUNDLE_NAME}/Contents/Python/max_rmv2/capabilities.py" in names
     assert f"{BUNDLE_NAME}/Contents/Python/tw_formats/rmv2_format.py" in names
+    assert f"{BUNDLE_NAME}/Contents/Python/tw_formats/windows_model_format.py" in names

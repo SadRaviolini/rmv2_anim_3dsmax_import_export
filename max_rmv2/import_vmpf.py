@@ -144,6 +144,8 @@ def _import_part_mesh(
     attach_skeleton: bool,
     extra: dict[str, Any],
     warnings: list[str],
+    create_smoothing_groups: bool = True,
+    import_explicit_normals: bool = True,
     import_as_editable_poly: bool = False,
 ) -> tuple[Any, int, int]:
     pdata = _vmpf_part_data(
@@ -157,6 +159,11 @@ def _import_part_mesh(
         warnings=warnings,
     )
 
+    sg_arr = (
+        None
+        if create_smoothing_groups
+        else np.zeros((len(pdata["tris"]),), dtype=np.uint32)
+    )
     node = backend.create_mesh_node(
         name=name,
         positions=pdata["positions"],
@@ -165,6 +172,8 @@ def _import_part_mesh(
         uv1=pdata["uv1"],
         colours=pdata["colours"],
         normals=pdata["normals"],
+        smoothing_groups=sg_arr,
+        apply_explicit_normals=bool(import_explicit_normals),
         import_as_editable_poly=import_as_editable_poly,
         world_mat4=np.eye(4, dtype=np.float64),
         parent=lod_node,
@@ -324,6 +333,8 @@ def _import_single_vmpf(
     total_verts = 0
     total_tris = 0
     meshes_created = 0
+    create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
+    import_explicit_normals = bool(opts.get("import_explicit_normals", True))
     import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
 
     if is_library:
@@ -380,6 +391,8 @@ def _import_single_vmpf(
                 parent=None,
                 layer_name=node_layer,
                 skeleton_root=skel_root if attach_skeleton else None,
+                create_smoothing_groups=create_smoothing_groups,
+                import_explicit_normals=import_explicit_normals,
                 import_as_editable_poly=import_as_editable_poly,
             )
             if len(vmpf.parts) == 1:
@@ -408,6 +421,8 @@ def _import_single_vmpf(
                     attach_skeleton=attach_skeleton,
                     extra=extra,
                     warnings=warnings,
+                    create_smoothing_groups=create_smoothing_groups,
+                    import_explicit_normals=import_explicit_normals,
                     import_as_editable_poly=import_as_editable_poly,
                 )
                 created_nodes.append(node)
@@ -450,6 +465,8 @@ def _import_single_vmpf(
                     parent=None,
                     layer_name=node_layer,
                     skeleton_root=skel_root if attach_skeleton else None,
+                    create_smoothing_groups=create_smoothing_groups,
+                    import_explicit_normals=import_explicit_normals,
                     import_as_editable_poly=import_as_editable_poly,
                 )
                 vc = int(pdata["vertex_count"])
@@ -471,6 +488,8 @@ def _import_single_vmpf(
                     attach_skeleton=attach_skeleton,
                     extra=extra,
                     warnings=warnings,
+                    create_smoothing_groups=create_smoothing_groups,
+                    import_explicit_normals=import_explicit_normals,
                     import_as_editable_poly=import_as_editable_poly,
                 )
             created_nodes.append(node)

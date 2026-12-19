@@ -141,6 +141,36 @@ _BBOX_SIZE = 24
 _PARAMS_FROM_VERSION = 4
 
 
+def argb_to_rgba(colours: np.ndarray) -> np.ndarray:
+    """Convert on-disk `.rigid_model` / ARM / `.windows_model` ARGB float4
+    vertex colours `[A, R, G, B]` into standard RGBA `[R, G, B, A]`.
+
+    Confirmed across all painted Napoleon `.rigid_model` and
+    `.rigid_model_animation` meshes: channel 0 holds constant Alpha (`1.0`)
+    while channels 1, 2, 3 carry the RGB / grayscale AO values (e.g.
+    `[1.0, 0.392, 0.448, 0.360]` on mossy boulders and `[1.0, 0.0, 0.0, 0.0]`
+    for opaque black).
+    """
+    arr = np.asarray(colours, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        raise ArmFormatError(f"Expected (N, 4) colour array, got shape {arr.shape}")
+    if len(arr) == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    return arr[:, [1, 2, 3, 0]].copy()
+
+
+def rgba_to_argb(colours: np.ndarray) -> np.ndarray:
+    """Convert standard RGBA `[R, G, B, A]` vertex colours into on-disk
+    `.rigid_model` / ARM / `.windows_model` ARGB `[A, R, G, B]` float4 order.
+    """
+    arr = np.asarray(colours, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        raise ArmFormatError(f"Expected (N, 4) colour array, got shape {arr.shape}")
+    if len(arr) == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    return arr[:, [3, 0, 1, 2]].copy()
+
+
 def vertex_floats(version: int) -> int:
     """The stride, in float32, of one vertex of this object version."""
     if version == NO_HEADER_VERSION:

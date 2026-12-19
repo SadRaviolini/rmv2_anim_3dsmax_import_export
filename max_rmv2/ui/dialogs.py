@@ -1159,6 +1159,26 @@ class ImportArmDialog(_BaseIoDialog):
         )
         form.addRow("", self.combine_lod_subobjects_check)
 
+        self.create_smoothing_groups_check = QtWidgets.QCheckBox(
+            "Create 3ds Max Smoothing Groups from normals", self
+        )
+        self.create_smoothing_groups_check.setChecked(True)
+        _set_tip(
+            self.create_smoothing_groups_check,
+            metadata.FIELD_TOOLTIPS["create_smoothing_groups"],
+        )
+        form.addRow("", self.create_smoothing_groups_check)
+
+        self.import_explicit_normals_check = QtWidgets.QCheckBox(
+            "Import explicit vertex normals (Edit_Normals)", self
+        )
+        self.import_explicit_normals_check.setChecked(True)
+        _set_tip(
+            self.import_explicit_normals_check,
+            metadata.FIELD_TOOLTIPS["import_explicit_normals"],
+        )
+        form.addRow("", self.import_explicit_normals_check)
+
         self.import_as_editable_poly_check = QtWidgets.QCheckBox(
             "Import as Editable Poly (instead of Editable Mesh)", self
         )
@@ -1215,6 +1235,14 @@ class ImportArmDialog(_BaseIoDialog):
             self.combine_lod_subobjects_check.setChecked(
                 _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
             )
+        if qs.contains(self._settings_key("create_smoothing_groups")):
+            self.create_smoothing_groups_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_smoothing_groups"), True)
+            )
+        if qs.contains(self._settings_key("import_explicit_normals")):
+            self.import_explicit_normals_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_explicit_normals"), True)
+            )
         if qs.contains(self._settings_key("import_as_editable_poly")):
             self.import_as_editable_poly_check.setChecked(
                 _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
@@ -1250,6 +1278,14 @@ class ImportArmDialog(_BaseIoDialog):
             bool(self.combine_lod_subobjects_check.isChecked()),
         )
         qs.setValue(
+            self._settings_key("create_smoothing_groups"),
+            bool(self.create_smoothing_groups_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_explicit_normals"),
+            bool(self.import_explicit_normals_check.isChecked()),
+        )
+        qs.setValue(
             self._settings_key("import_as_editable_poly"),
             bool(self.import_as_editable_poly_check.isChecked()),
         )
@@ -1266,6 +1302,12 @@ class ImportArmDialog(_BaseIoDialog):
             "create_helpers": helpers_on,
             "combine_lod_subobjects": (not helpers_on)
             and bool(self.combine_lod_subobjects_check.isChecked()),
+            "create_smoothing_groups": bool(
+                self.create_smoothing_groups_check.isChecked()
+            ),
+            "import_explicit_normals": bool(
+                self.import_explicit_normals_check.isChecked()
+            ),
             "import_as_editable_poly": bool(
                 self.import_as_editable_poly_check.isChecked()
             ),
@@ -2255,6 +2297,303 @@ class ExportRmaDialog(_BaseIoDialog):
             "anim_path": self.anim_path_edit.text().strip(),
             "frame_start": int(self.frame_start_spin.value()),
             "frame_end": int(self.frame_end_spin.value()),
+            "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
+            "global_scale": float(self.scale_spin.value()),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Windows Model (.windows_model) Import / Export
+# ---------------------------------------------------------------------------
+
+
+class ImportWindowsModelDialog(_BaseIoDialog):
+    """Options dialog for importing `.windows_model` building window/door files."""
+
+    _settings_group = "dialogs/ImportWindowsModel"
+    _multi_file = True
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
+        default_scale: float = 1.0,
+        default_auto_unit_scale: bool = True,
+        default_texture_root: str = "",
+        initial_path: str = "",
+    ) -> None:
+        super().__init__(parent, qsettings=qsettings)
+        self.setWindowTitle("Import Windows Model (.windows_model)")
+        self.setMinimumWidth(480)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+
+        path_tip = (
+            "Path to one or multiple ';'-separated .windows_model files (Empire / Napoleon / "
+            "Shogun 2 building windows and doors). Multi-file imports place each model onto its own layer."
+        )
+        path_row, self.path_edit, self.browse_btn = _make_path_row(
+            self,
+            "Windows Model (*.windows_model);;All Files (*)",
+            save=False,
+            initial=initial_path,
+            edit_tip=path_tip,
+            browse_tip="Select one or multiple .windows_model files to import.",
+            multi=True,
+            get_start_dir=self._get_last_dir,
+            on_picked=self._record_picked_path,
+        )
+        _add_row(form, "Windows File(s):", path_row, path_tip)
+
+        self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
+            form,
+            self,
+            backend,
+            default_scale=default_scale,
+            default_auto_unit_scale=default_auto_unit_scale,
+        )
+
+        self.build_materials_check = QtWidgets.QCheckBox(
+            _material_checkbox_label(backend, "viewport previews"), self
+        )
+        self.build_materials_check.setChecked(True)
+        _set_tip(self.build_materials_check, metadata.FIELD_TOOLTIPS["build_materials"])
+        form.addRow("", self.build_materials_check)
+
+        tex_row, self.texture_root_edit, self.texture_browse_btn = _make_path_row(
+            self,
+            "",
+            directory=True,
+            initial=default_texture_root,
+            edit_tip=metadata.FIELD_TOOLTIPS["texture_root"],
+        )
+        _add_row(form, "Texture Root Dir:", tex_row, metadata.FIELD_TOOLTIPS["texture_root"])
+
+        self.create_helpers_check = QtWidgets.QCheckBox(
+            "Create Helper hierarchy objects (Root / LOD Dummies)", self
+        )
+        self.create_helpers_check.setChecked(True)
+        _set_tip(self.create_helpers_check, metadata.FIELD_TOOLTIPS["create_helpers"])
+        form.addRow("", self.create_helpers_check)
+
+        self.combine_lod_subobjects_check = QtWidgets.QCheckBox(
+            "Combine all window/door parts into one mesh/poly", self
+        )
+        self.combine_lod_subobjects_check.setChecked(False)
+        _set_tip(
+            self.combine_lod_subobjects_check,
+            metadata.FIELD_TOOLTIPS["combine_lod_subobjects"],
+        )
+        form.addRow("", self.combine_lod_subobjects_check)
+
+        self.create_smoothing_groups_check = QtWidgets.QCheckBox(
+            "Create 3ds Max Smoothing Groups from normals", self
+        )
+        self.create_smoothing_groups_check.setChecked(True)
+        _set_tip(
+            self.create_smoothing_groups_check,
+            metadata.FIELD_TOOLTIPS["create_smoothing_groups"],
+        )
+        form.addRow("", self.create_smoothing_groups_check)
+
+        self.import_explicit_normals_check = QtWidgets.QCheckBox(
+            "Import explicit vertex normals (Edit_Normals)", self
+        )
+        self.import_explicit_normals_check.setChecked(True)
+        _set_tip(
+            self.import_explicit_normals_check,
+            metadata.FIELD_TOOLTIPS["import_explicit_normals"],
+        )
+        form.addRow("", self.import_explicit_normals_check)
+
+        self.import_as_editable_poly_check = QtWidgets.QCheckBox(
+            "Import as Editable Poly (instead of Editable Mesh)", self
+        )
+        self.import_as_editable_poly_check.setChecked(False)
+        _set_tip(
+            self.import_as_editable_poly_check,
+            metadata.FIELD_TOOLTIPS["import_as_editable_poly"],
+        )
+        form.addRow("", self.import_as_editable_poly_check)
+
+        self.create_helpers_check.toggled.connect(self._sync_helper_dependent_controls)
+
+        layout.addLayout(form)
+        self._add_ok_cancel(
+            layout,
+            "Missing File",
+            "Select one or more .windows_model files.",
+        )
+        self._restore_dialog_settings()
+        self._sync_helper_dependent_controls()
+
+    def _sync_helper_dependent_controls(self) -> None:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        self.combine_lod_subobjects_check.setEnabled(not helpers_on)
+
+    def _restore_dialog_settings(self) -> None:
+        super()._restore_dialog_settings()
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        if qs.contains(self._settings_key("auto_unit_scale")):
+            self.auto_unit_check.setChecked(
+                _qs_bool(qs, self._settings_key("auto_unit_scale"), True)
+            )
+        if qs.contains(self._settings_key("global_scale")):
+            self.scale_spin.setValue(_qs_float(qs, self._settings_key("global_scale"), 1.0))
+        if qs.contains(self._settings_key("build_materials")):
+            self.build_materials_check.setChecked(
+                _qs_bool(qs, self._settings_key("build_materials"), True)
+            )
+        if qs.contains(self._settings_key("texture_root")):
+            self.texture_root_edit.setText(
+                _qs_str(qs, self._settings_key("texture_root"), "")
+            )
+        if qs.contains(self._settings_key("create_helpers")):
+            self.create_helpers_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_helpers"), True)
+            )
+        if qs.contains(self._settings_key("combine_lod_subobjects")):
+            self.combine_lod_subobjects_check.setChecked(
+                _qs_bool(qs, self._settings_key("combine_lod_subobjects"), False)
+            )
+        if qs.contains(self._settings_key("create_smoothing_groups")):
+            self.create_smoothing_groups_check.setChecked(
+                _qs_bool(qs, self._settings_key("create_smoothing_groups"), True)
+            )
+        if qs.contains(self._settings_key("import_explicit_normals")):
+            self.import_explicit_normals_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_explicit_normals"), True)
+            )
+        if qs.contains(self._settings_key("import_as_editable_poly")):
+            self.import_as_editable_poly_check.setChecked(
+                _qs_bool(qs, self._settings_key("import_as_editable_poly"), False)
+            )
+
+    def _save_dialog_settings(self) -> None:
+        qs = self._qsettings
+        if qs is None or not self._settings_group:
+            return
+        qs.setValue(
+            self._settings_key("auto_unit_scale"),
+            bool(self.auto_unit_check.isChecked()),
+        )
+        qs.setValue(self._settings_key("global_scale"), float(self.scale_spin.value()))
+        qs.setValue(
+            self._settings_key("build_materials"),
+            bool(self.build_materials_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("texture_root"),
+            self.texture_root_edit.text().strip(),
+        )
+        qs.setValue(
+            self._settings_key("create_helpers"),
+            bool(self.create_helpers_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("combine_lod_subobjects"),
+            bool(self.combine_lod_subobjects_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("create_smoothing_groups"),
+            bool(self.create_smoothing_groups_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_explicit_normals"),
+            bool(self.import_explicit_normals_check.isChecked()),
+        )
+        qs.setValue(
+            self._settings_key("import_as_editable_poly"),
+            bool(self.import_as_editable_poly_check.isChecked()),
+        )
+        super()._save_dialog_settings()
+
+    def get_options(self) -> dict[str, Any]:
+        helpers_on = bool(self.create_helpers_check.isChecked())
+        return {
+            "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
+            "global_scale": float(self.scale_spin.value()),
+            "build_materials": bool(self.build_materials_check.isChecked()),
+            "texture_root": self.texture_root_edit.text().strip(),
+            "create_helpers": helpers_on,
+            "combine_lod_subobjects": (not helpers_on)
+            and bool(self.combine_lod_subobjects_check.isChecked()),
+            "create_smoothing_groups": bool(
+                self.create_smoothing_groups_check.isChecked()
+            ),
+            "import_explicit_normals": bool(
+                self.import_explicit_normals_check.isChecked()
+            ),
+            "import_as_editable_poly": bool(
+                self.import_as_editable_poly_check.isChecked()
+            ),
+        }
+
+
+class ExportWindowsModelDialog(_BaseIoDialog):
+    """Options dialog for exporting `.windows_model` files."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        backend: MaxSceneBackend | None = None,
+        qsettings: QtCore.QSettings | None = None,
+        default_scale: float = 1.0,
+        default_auto_unit_scale: bool = True,
+        initial_path: str = "",
+    ) -> None:
+        super().__init__(parent, qsettings=qsettings)
+        self.setWindowTitle("Export Windows Model (.windows_model)")
+        self.setMinimumWidth(480)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+
+        path_row, self.path_edit, self.browse_btn = _make_path_row(
+            self,
+            "Windows Model (*.windows_model);;All Files (*)",
+            save=True,
+            initial=initial_path,
+            edit_tip="Destination .windows_model file path (typically *_windows_doors.windows_model).",
+        )
+        _add_row(form, "Output File:", path_row, "Destination .windows_model path.")
+
+        self.version_combo = QtWidgets.QComboBox(self)
+        _populate_combo(
+            self.version_combo,
+            [
+                (
+                    None,
+                    "Auto (from Root metadata or v5)",
+                    "Use the version stored on the active Root helper (default v5).",
+                ),
+                *metadata.WINDOWS_VERSION_ITEMS,
+            ],
+        )
+        _add_row(form, "Object Version:", self.version_combo, metadata.FIELD_TOOLTIPS["version"])
+
+        self.unit_label, self.auto_unit_check, self.scale_spin = _add_unit_scale_widgets(
+            form,
+            self,
+            backend,
+            default_scale=default_scale,
+            default_auto_unit_scale=default_auto_unit_scale,
+        )
+
+        layout.addLayout(form)
+        self._add_ok_cancel(
+            layout, "Missing File", "Choose a destination .windows_model file."
+        )
+
+    def get_options(self) -> dict[str, Any]:
+        return {
+            "version": self.version_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
             "auto_unit_scale": bool(self.auto_unit_check.isChecked()),
             "global_scale": float(self.scale_spin.value()),
         }

@@ -64,6 +64,9 @@ fn TotalWarRMV2_RegisterMenus =
                     preRome2Menu.CreateSeparator "8F3F0F4E-9A5C-4D31-8A4B-1C0F291A3018"
                     preRome2Menu.CreateAction "8F3F0F4E-9A5C-4D31-8A4B-1C0F291A3019" 647394 "TW_ImportRMA`Total War"
                     preRome2Menu.CreateAction "8F3F0F4E-9A5C-4D31-8A4B-1C0F291A3020" 647394 "TW_ExportRMA`Total War"
+                    preRome2Menu.CreateSeparator "8F3F0F4E-9A5C-4D31-8A4B-1C0F291A3021"
+                    preRome2Menu.CreateAction "8F3F0F4E-9A5C-4D31-8A4B-1C0F291A3022" 647394 "TW_ImportWindowsModel`Total War"
+                    preRome2Menu.CreateAction "8F3F0F4E-9A5C-4D31-8A4B-1C0F291A3023" 647394 "TW_ExportWindowsModel`Total War"
                 )
             )
         )

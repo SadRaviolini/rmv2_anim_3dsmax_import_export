@@ -19,12 +19,14 @@ from . import (
     export_rmv2,
     export_vmpf,
     export_vwm,
+    export_windows_model,
     import_anim,
     import_arm,
     import_rma,
     import_rmv2,
     import_vmpf,
     import_vwm,
+    import_windows_model,
 )
 from .max_backend import MaxSceneBackend, get_default_backend
 from .ui.dialogs import (
@@ -34,12 +36,14 @@ from .ui.dialogs import (
     ExportRmv2Dialog,
     ExportVmpfDialog,
     ExportVwmDialog,
+    ExportWindowsModelDialog,
     ImportAnimDialog,
     ImportArmDialog,
     ImportRmaDialog,
     ImportRmv2Dialog,
     ImportVmpfDialog,
     ImportVwmDialog,
+    ImportWindowsModelDialog,
     check_runtime_dependencies,
 )
 from .ui.main_panel import TotalWarDockWidget
@@ -451,6 +455,62 @@ def run_export_rma(
     return export_rma.export_file(active_backend, dlg.filepath(), dlg.get_options())
 
 
+def run_import_windows_model(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+    *,
+    qsettings: QtCore.QSettings | None = None,
+) -> tuple[Any, dict[str, Any], list[str]] | None:
+    """Open the Import `.windows_model` dialog and import."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    qs = qsettings or _default_qsettings()
+    scale, tex_root, auto_units = _read_defaults(qs)
+    dlg = ImportWindowsModelDialog(
+        host,
+        backend=active_backend,
+        qsettings=qs,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+        default_texture_root=tex_root,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    paths = dlg.filepaths()
+    opts = dlg.get_options()
+    if len(paths) > 1:
+        result: tuple[Any, dict[str, Any], list[str]] = (
+            import_windows_model.import_files(active_backend, paths, opts)
+        )
+    else:
+        result = import_windows_model.import_file(
+            active_backend, dlg.filepath(), opts
+        )
+    _notify_selection_changed()
+    return result
+
+
+def run_export_windows_model(
+    backend: MaxSceneBackend | None = None,
+    parent: QtWidgets.QWidget | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Open the Export `.windows_model` dialog and export."""
+    active_backend = backend or get_default_backend()
+    host = parent if parent is not None else _get_max_main_window()
+    scale, _, auto_units = _read_defaults()
+    dlg = ExportWindowsModelDialog(
+        host,
+        backend=active_backend,
+        default_scale=scale,
+        default_auto_unit_scale=auto_units,
+    )
+    if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+        return None
+    return export_windows_model.export_file(
+        active_backend, dlg.filepath(), dlg.get_options()
+    )
+
+
 def run_batch_export_rmv2(
     backend: MaxSceneBackend | None = None,
     parent: QtWidgets.QWidget | None = None,
@@ -480,3 +540,5 @@ open_import_vwm = run_import_vwm
 open_export_vwm = run_export_vwm
 open_import_rma = run_import_rma
 open_export_rma = run_export_rma
+open_import_windows_model = run_import_windows_model
+open_export_windows_model = run_export_windows_model

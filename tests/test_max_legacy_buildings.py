@@ -672,12 +672,15 @@ def test_vwm_combine_lod_subobjects_with_skinned_and_attachments(tmp_path: Path)
     np.testing.assert_array_equal(
         lod0_node.face_mat_ids, np.array([1, 1, 2, 2, 3, 3], dtype=np.int32)
     )
+    # LOD1 has [body_a, hat] and shares LOD0's Multi/Sub-Object material -> hat maps to slot 3
     np.testing.assert_array_equal(
-        lod1_node.face_mat_ids, np.array([1, 1, 2, 2], dtype=np.int32)
+        lod1_node.face_mat_ids, np.array([1, 1, 3, 3], dtype=np.int32)
     )
     assert lod0_node.material["material_type"] == "MULTI_SUB"
+    assert lod0_node.material["name"] == "grenadier"
     assert lod0_node.material["numsubs"] == 3
     assert lod0_node.material["sub_names"] == ["body_a", "body_b", "hat"]
+    assert lod1_node.material is lod0_node.material
     assert lod0_node.skin is not None
     # Last 4 vertices belong to bone-1 rigid attachment transformed into combined skin weights
     assert len(lod0_node.skin[1]) == 12

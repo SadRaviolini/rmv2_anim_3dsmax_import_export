@@ -299,6 +299,11 @@ def export_file(
         if extracted is None:
             continue
 
+        weld_colours = (
+            extracted["colours"]
+            if extracted.get("has_colours", True)
+            else np.ones((int(extracted["nl"]), 4), dtype=np.float32)
+        )
         welded = export_rmv2.weld_loops(
             extracted["loop_vidx"],
             extracted["tri_loops"],
@@ -307,7 +312,7 @@ def export_file(
             extracted["binormals_g"],
             extracted["uv0_g"],
             extracted["uv1_g"],
-            extracted["colours"],
+            weld_colours,
             extracted["mirrored"],
             quantize_half_uv=is_skinned,
             max_vertices=65536,

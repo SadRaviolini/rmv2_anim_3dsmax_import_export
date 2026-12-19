@@ -452,22 +452,191 @@ def _collect_attach_points(rmv: rf.RmvFile) -> list[rf.RmvAttachmentPoint]:
     return []
 
 
+def _lod_role_counts(models: list[rf.RmvModel]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for m in models:
+        if not getattr(m.material, "model_name", ""):
+            role = _S2_TREE_ROLE.get(int(m.material.material_id))
+            if role:
+                counts[role] = counts.get(role, 0) + 1
+    return counts
+
+
+def _rmv2_sub_material_entry(
+    model: rf.RmvModel,
+    settings: metadata.MeshSettings,
+    sub_name: str,
+    fallback_dir: str,
+) -> rmv2_materials.SubMaterialEntry:
+    material = model.material
+    mat_textures = [(int(t), p) for t, p in getattr(material, "textures", [])]
+    preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
+        material.material_id, mat_textures, settings.alpha_mode
+    )
+    key = rmv2_materials.make_sub_material_key(
+        material_id=int(material.material_id),
+        vertex_format=int(model.mesh.raw_format),
+        shader_name=settings.shader_name,
+        raw_alpha_mode=settings.alpha_mode,
+        preview_alpha_mode=preview_alpha,
+        render_flag=int(settings.render_flag),
+        raw_textures=mat_textures,
+        preview_textures=preview_tex,
+        part_name=sub_name,
+    )
+    return rmv2_materials.SubMaterialEntry(
+        key=key,
+        name=sub_name,
+        preview_textures=preview_tex,
+        preview_alpha=preview_alpha,
+        fallback_dir=fallback_dir,
+    )
+
+
+def _combinable_rmv2_entries(
+    lod: rf.RmvLod,
+) -> list[tuple[int, rf.RmvModel]]:
+    return [
+        (idx, model)
+        for idx, model in enumerate(lod.models)
+        if _cloth_skeleton(model) is None
+        and _rope_graph(model) is None
+        and model.mesh.vertex_count > 0
+        and len(model.mesh.indices) >= 3
+    ]
+
+
+def _combined_sub_name(
+    model: rf.RmvModel,
+    orig_plan: dict[str, Any] | None,
+    combined_name: str,
+    sub_idx: int,
+    role_counts: dict[str, int],
+) -> str:
+    material = model.material
+    role = _S2_TREE_ROLE.get(int(material.material_id))
+    mat_slot_fallback = sub_idx + 1
+    if orig_plan is not None and orig_plan["use_piece_naming"]:
+        return str(orig_plan["name"])
+    if (material.model_name or "").strip():
+        return material.model_name.strip()
+    if role:
+        return (
+            f"{combined_name}_{role}_{mat_slot_fallback}"
+            if role_counts.get(role, 0) > 1
+            else f"{combined_name}_{role}"
+        )
+    return f"{combined_name}_mat{mat_slot_fallback}"
+
+
+def _collect_rmv2_combined_lod_specs(
+    lods: list[rf.RmvLod],
+    stem: str,
+    fallback_dir: str,
+) -> list[tuple[str, list[rmv2_materials.SubMaterialEntry]]]:
+    specs: list[tuple[str, list[rmv2_materials.SubMaterialEntry]]] = []
+    for lod_index, lod in enumerate(lods):
+        combined_name = scene_layout.combined_lod_name(stem, lod_index, len(lods))
+        combinable_entries = _combinable_rmv2_entries(lod)
+        if not combinable_entries:
+            specs.append((combined_name, []))
+            continue
+        role_counts = _lod_role_counts(lod.models)
+        raw_names = [
+            (getattr(m.material, "model_name", "") or "").strip() for m in lod.models
+        ]
+        piece_plans = scene_layout.plan_building_piece_lod(
+            raw_names, stem, lod_index=lod_index, lod_count=len(lods)
+        )
+        entries: list[rmv2_materials.SubMaterialEntry] = []
+        for sub_idx, (orig_idx, model) in enumerate(combinable_entries):
+            settings = _build_mesh_settings(model, model.material)
+            sub_name = _combined_sub_name(
+                model, piece_plans[orig_idx], combined_name, sub_idx, role_counts
+            )
+            entries.append(
+                _rmv2_sub_material_entry(model, settings, sub_name, fallback_dir)
+            )
+        specs.append((combined_name, entries))
+    return specs
+
+
+def _collect_rmv2_piece_group_specs(
+    lods: list[rf.RmvLod],
+    stem: str,
+    fallback_dir: str,
+) -> dict[str, list[tuple[int, str, list[rmv2_materials.SubMaterialEntry]]]]:
+    """Collect building-piece multi-sub group entries across LODs keyed by LOD-free group key."""
+    groups_by_base: dict[
+        str, list[tuple[int, str, list[rmv2_materials.SubMaterialEntry]]]
+    ] = {}
+    for lod_index, lod in enumerate(lods):
+        raw_names = [
+            (getattr(m.material, "model_name", "") or "").strip() for m in lod.models
+        ]
+        piece_plans = scene_layout.plan_building_piece_lod(
+            raw_names, stem, lod_index=lod_index, lod_count=len(lods)
+        )
+        grouped_models: dict[str, list[tuple[int, rf.RmvModel, dict[str, Any]]]] = {}
+        for mesh_index, model in enumerate(lod.models):
+            plan = piece_plans[mesh_index]
+            if (
+                plan is None
+                or int(plan["group_size"]) <= 1
+                or _cloth_skeleton(model) is not None
+                or _rope_graph(model) is not None
+                or model.mesh.vertex_count <= 0
+            ):
+                continue
+            grouped_models.setdefault(plan["group_key"], []).append(
+                (mesh_index, model, plan)
+            )
+        for members in grouped_models.values():
+            if len(members) <= 1:
+                continue
+            group_base_name = str(members[0][2]["group_base_name"])
+            base_group_key = (
+                rmv2_materials.strip_lod_tokens(group_base_name).lower()
+                or group_base_name.lower()
+            )
+            entries: list[rmv2_materials.SubMaterialEntry] = []
+            for _idx, grp_model, grp_plan in members:
+                grp_settings = _build_mesh_settings(grp_model, grp_model.material)
+                entries.append(
+                    _rmv2_sub_material_entry(
+                        grp_model, grp_settings, str(grp_plan["name"]), fallback_dir
+                    )
+                )
+            groups_by_base.setdefault(base_group_key, []).append(
+                (lod_index, group_base_name, entries)
+            )
+    return groups_by_base
+
+
 def _import_single_rmv2(
     backend: MaxSceneBackend,
     filepath: str,
     opts: dict[str, Any],
     *,
     target_layer: str | None = None,
+    preloaded_rmv: rf.RmvFile | None = None,
+    combined_assignments: list[rmv2_materials.LodMaterialAssignment] | None = None,
+    piece_group_assignments: dict[tuple[str, int], rmv2_materials.LodMaterialAssignment]
+    | None = None,
+    single_mat_cache: dict[rmv2_materials.SubMaterialKey, Any] | None = None,
 ) -> tuple[Any, dict[str, Any], list[str]]:
     """Import one `.rigid_model_v2` file inside an active backend undo block."""
     warnings: list[str] = []
 
-    with open(filepath, "rb") as handle:
-        data = handle.read()
-    try:
-        rmv = rf.load(data)
-    except rf.RmvFormatError as exc:
-        raise Rmv2ImportError(str(exc)) from exc
+    if preloaded_rmv is not None:
+        rmv = preloaded_rmv
+    else:
+        with open(filepath, "rb") as handle:
+            data = handle.read()
+        try:
+            rmv = rf.load(data)
+        except rf.RmvFormatError as exc:
+            raise Rmv2ImportError(str(exc)) from exc
 
     if rmv.version not in metadata.RMV2_VERSIONS:
         raise Rmv2ImportError(
@@ -657,15 +826,45 @@ def _import_single_rmv2(
     create_smoothing_groups = bool(opts.get("create_smoothing_groups", True))
     import_explicit_normals = bool(opts.get("import_explicit_normals", True))
     import_as_editable_poly = bool(opts.get("import_as_editable_poly", False))
+    build_mats = bool(opts.get("build_materials", True))
+    texture_root = str(opts.get("texture_root", ""))
+    fallback_dir = os.path.dirname(filepath)
+    mat_cache: dict[rmv2_materials.SubMaterialKey, Any] = (
+        single_mat_cache if single_mat_cache is not None else {}
+    )
+    shared_scope_multi_lod = len(lods) > 1 or single_mat_cache is not None
 
-    def _lod_role_counts(models: list[rf.RmvModel]) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for m in models:
-            if not getattr(m.material, "model_name", ""):
-                role = _S2_TREE_ROLE.get(int(m.material.material_id))
-                if role:
-                    counts[role] = counts.get(role, 0) + 1
-        return counts
+    if combine_lods and combined_assignments is None:
+        combined_specs = _collect_rmv2_combined_lod_specs(lods, stem, fallback_dir)
+        combined_assignments = rmv2_materials.plan_lod_materials(
+            backend=backend,
+            lod_entries=combined_specs,
+            shared_base_name=rmv2_materials.strip_lod_tokens(stem) or stem,
+            build_materials=build_mats,
+            texture_root=texture_root,
+            default_fallback_dir=fallback_dir,
+        )
+
+    if (not combine_lods) and piece_group_assignments is None:
+        piece_group_assignments = {}
+        piece_specs_by_base = _collect_rmv2_piece_group_specs(lods, stem, fallback_dir)
+        for base_group_key, lod_group_list in piece_specs_by_base.items():
+            planned_list = rmv2_materials.plan_lod_materials(
+                backend=backend,
+                lod_entries=[
+                    (grp_base_name, entries)
+                    for _li, grp_base_name, entries in lod_group_list
+                ],
+                shared_base_name=(
+                    rmv2_materials.strip_lod_tokens(lod_group_list[0][1])
+                    or lod_group_list[0][1]
+                ),
+                build_materials=build_mats,
+                texture_root=texture_root,
+                default_fallback_dir=fallback_dir,
+            )
+            for (li, _grp_base_name, _entries), asgn in zip(lod_group_list, planned_list):
+                piece_group_assignments[(base_group_key, li)] = asgn
 
     def _import_individual_model(
         lod_index: int,
@@ -681,6 +880,7 @@ def _import_single_rmv2(
         role_counts: dict[str, int] | None = None,
         piece_plan: dict[str, Any] | None = None,
         shared_material: Any | None = None,
+        mat_id_override: int | None = None,
     ) -> None:
         material = model.material
         mesh_data = model.mesh
@@ -703,10 +903,16 @@ def _import_single_rmv2(
         )
         settings = _build_mesh_settings(model, material)
         nf = len(mesh_data.indices) // 3
+        resolved_mat_id = (
+            int(mat_id_override)
+            if mat_id_override is not None
+            else (int(piece_plan["mat_id"]) if piece_plan is not None else None)
+        )
         face_mat_ids = (
-            np.full((nf,), int(piece_plan["mat_id"]), dtype=np.int32)
+            np.full((nf,), resolved_mat_id, dtype=np.int32)
             if (
-                piece_plan is not None
+                resolved_mat_id is not None
+                and piece_plan is not None
                 and int(piece_plan.get("group_size", 1)) > 1
                 and nf > 0
             )
@@ -807,24 +1013,27 @@ def _import_single_rmv2(
 
         _store_collider(backend, node, material, scale, pivot_max)
 
-        if opts.get("build_materials", True):
+        if build_mats:
             if shared_material is not None:
                 backend.assign_material(node, shared_material)
             else:
-                mat_textures = [
-                    (int(t), p) for t, p in getattr(material, "textures", [])
-                ]
-                preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
-                    material.material_id, mat_textures, settings.alpha_mode
-                )
-                pbr = rmv2_materials.build_material(
-                    backend=backend,
-                    name=name,
-                    textures=preview_tex,
-                    alpha_mode=preview_alpha,
-                    texture_root=str(opts.get("texture_root", "")),
-                    fallback_dir=os.path.dirname(filepath),
-                )
+                entry = _rmv2_sub_material_entry(model, settings, name, fallback_dir)
+                pbr = mat_cache.get(entry.key)
+                if pbr is None:
+                    mat_name = (
+                        rmv2_materials.strip_lod_tokens(name)
+                        if shared_scope_multi_lod
+                        else name
+                    )
+                    pbr = rmv2_materials.build_material(
+                        backend=backend,
+                        name=mat_name,
+                        textures=entry.preview_textures,
+                        alpha_mode=entry.preview_alpha,
+                        texture_root=texture_root,
+                        fallback_dir=fallback_dir,
+                    )
+                    mat_cache[entry.key] = pbr
                 backend.assign_material(node, pbr)
 
         lod_nodes.append(node)
@@ -870,14 +1079,7 @@ def _import_single_rmv2(
         )
 
         if combine_lods:
-            combinable_entries = [
-                (idx, model)
-                for idx, model in enumerate(lod.models)
-                if _cloth_skeleton(model) is None
-                and _rope_graph(model) is None
-                and model.mesh.vertex_count > 0
-                and len(model.mesh.indices) >= 3
-            ]
+            combinable_entries = _combinable_rmv2_entries(lod)
             combinable_idx_set = {idx for idx, _ in combinable_entries}
             special_entries = [
                 (idx, model)
@@ -887,38 +1089,22 @@ def _import_single_rmv2(
 
             combined_name = scene_layout.combined_lod_name(stem, lod_index, len(lods))
             if combinable_entries:
+                assert combined_assignments is not None
+                asgn = combined_assignments[lod_index]
                 parts: list[tuple[rf.RmvMeshData, np.ndarray, metadata.MeshSettings, int]] = []
-                sub_specs: list[tuple[int, str, list[tuple[int, str]], str]] = []
                 for sub_idx, (_orig_idx, model) in enumerate(combinable_entries):
-                    mat_id = sub_idx + 1
+                    mat_id = (
+                        asgn.mat_ids[sub_idx]
+                        if sub_idx < len(asgn.mat_ids)
+                        else (sub_idx + 1)
+                    )
                     material = model.material
                     pivot_max = (
                         np.array(math3d.game_to_max_v(material.pivot), dtype=np.float64)
                         * scale
                     )
                     settings = _build_mesh_settings(model, material)
-                    orig_plan = piece_plans[_orig_idx]
-                    role = _S2_TREE_ROLE.get(int(material.material_id))
-                    if orig_plan is not None and orig_plan["use_piece_naming"]:
-                        sub_name = str(orig_plan["name"])
-                    elif (material.model_name or "").strip():
-                        sub_name = material.model_name.strip()
-                    elif role:
-                        sub_name = (
-                            f"{combined_name}_{role}_{mat_id}"
-                            if role_counts.get(role, 0) > 1
-                            else f"{combined_name}_{role}"
-                        )
-                    else:
-                        sub_name = f"{combined_name}_mat{mat_id}"
                     parts.append((model.mesh, pivot_max, settings, mat_id))
-                    mat_textures = [
-                        (int(t), p) for t, p in getattr(material, "textures", [])
-                    ]
-                    preview_tex, preview_alpha = rmv2_materials.preview_textures_and_alpha(
-                        material.material_id, mat_textures, settings.alpha_mode
-                    )
-                    sub_specs.append((mat_id, sub_name, preview_tex, preview_alpha))
 
                 node = mesh_build.build_combined_mesh_node(
                     backend=backend,
@@ -953,15 +1139,8 @@ def _import_single_rmv2(
                             skeleton.attach_rigid_to_bone(backend, node, bnode)
                     _store_collider(backend, node, only_mat, scale, only_pivot)
 
-                if opts.get("build_materials", True):
-                    mat = rmv2_materials.build_multi_sub_material(
-                        backend=backend,
-                        name=combined_name,
-                        sub_specs=sub_specs,
-                        texture_root=str(opts.get("texture_root", "")),
-                        fallback_dir=os.path.dirname(filepath),
-                    )
-                    backend.assign_material(node, mat)
+                if build_mats and asgn.material is not None:
+                    backend.assign_material(node, asgn.material)
 
                 lod_nodes.append(node)
                 created_nodes.append(node)
@@ -984,61 +1163,44 @@ def _import_single_rmv2(
                     piece_plan=piece_plans[mesh_index],
                 )
         else:
-            shared_mats: dict[str, Any] = {}
-            if opts.get("build_materials", True):
-                grouped_models: dict[
-                    str, list[tuple[int, rf.RmvModel, dict[str, Any]]]
-                ] = {}
-                for mesh_index, model in enumerate(lod.models):
-                    plan = piece_plans[mesh_index]
-                    if (
-                        plan is None
-                        or int(plan["group_size"]) <= 1
-                        or _cloth_skeleton(model) is not None
-                        or _rope_graph(model) is not None
-                        or model.mesh.vertex_count <= 0
-                    ):
-                        continue
-                    grouped_models.setdefault(plan["group_key"], []).append(
-                        (mesh_index, model, plan)
-                    )
-                for group_key, members in grouped_models.items():
-                    if len(members) <= 1:
-                        continue
-                    sub_specs = []
-                    for _idx, grp_model, grp_plan in members:
-                        grp_mat = grp_model.material
-                        grp_settings = _build_mesh_settings(grp_model, grp_mat)
-                        grp_textures = [
-                            (int(t), p) for t, p in getattr(grp_mat, "textures", [])
-                        ]
-                        preview_tex, preview_alpha = (
-                            rmv2_materials.preview_textures_and_alpha(
-                                grp_mat.material_id,
-                                grp_textures,
-                                grp_settings.alpha_mode,
-                            )
+            grouped_member_pos: dict[int, tuple[Any | None, int | None]] = {}
+            grouped_models: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for mesh_index, model in enumerate(lod.models):
+                plan = piece_plans[mesh_index]
+                if (
+                    plan is None
+                    or int(plan["group_size"]) <= 1
+                    or _cloth_skeleton(model) is not None
+                    or _rope_graph(model) is not None
+                    or model.mesh.vertex_count <= 0
+                ):
+                    continue
+                grouped_models.setdefault(plan["group_key"], []).append(
+                    (mesh_index, plan)
+                )
+            assert piece_group_assignments is not None
+            for members in grouped_models.values():
+                if len(members) <= 1:
+                    continue
+                group_base_name = str(members[0][1]["group_base_name"])
+                base_group_key = (
+                    rmv2_materials.strip_lod_tokens(group_base_name).lower()
+                    or group_base_name.lower()
+                )
+                grp_asgn = piece_group_assignments.get((base_group_key, lod_index))
+                if grp_asgn is not None:
+                    for pos, (m_idx, _plan) in enumerate(members):
+                        mid = (
+                            grp_asgn.mat_ids[pos]
+                            if pos < len(grp_asgn.mat_ids)
+                            else None
                         )
-                        sub_specs.append(
-                            (
-                                int(grp_plan["mat_id"]),
-                                str(grp_plan["name"]),
-                                preview_tex,
-                                preview_alpha,
-                            )
-                        )
-                    shared_mats[group_key] = rmv2_materials.build_multi_sub_material(
-                        backend=backend,
-                        name=str(members[0][2]["group_base_name"]),
-                        sub_specs=sub_specs,
-                        texture_root=str(opts.get("texture_root", "")),
-                        fallback_dir=os.path.dirname(filepath),
-                    )
+                        grouped_member_pos[m_idx] = (grp_asgn.material, mid)
 
             for mesh_index, model in enumerate(lod.models):
                 plan = piece_plans[mesh_index]
-                shared_mat = (
-                    shared_mats.get(plan["group_key"]) if plan is not None else None
+                shared_mat, mat_id_ovr = grouped_member_pos.get(
+                    mesh_index, (None, None)
                 )
                 _import_individual_model(
                     lod_index,
@@ -1053,6 +1215,7 @@ def _import_single_rmv2(
                     role_counts=role_counts,
                     piece_plan=plan,
                     shared_material=shared_mat,
+                    mat_id_override=mat_id_ovr,
                 )
 
         _bind_cloths(backend, cloths, weighted)
@@ -1119,7 +1282,9 @@ def import_files(
 
     When multiple files are imported, each file is placed onto its own layer
     named after its filename stem (with LOD sub-layers nested when Helper
-    hierarchy creation is enabled).
+    hierarchy creation is enabled). Companion `_lodNN` files sharing the same
+    object / destruct-level base name share a single material plan so
+    identical material & vertex types across LODs reuse one material.
     """
     if backend is None:
         backend = get_default_backend()
@@ -1151,15 +1316,121 @@ def import_files(
     }
     used_layers: dict[str, int] = {}
 
+    create_helpers = bool(opts.get("create_helpers", True))
+    combine_lods = (not create_helpers) and bool(
+        opts.get("combine_lod_subobjects", False)
+    )
+    build_mats = bool(opts.get("build_materials", True))
+    texture_root = str(opts.get("texture_root", ""))
+    first_only = opts.get("import_lods", "ALL") == "FIRST"
+
+    # Identify multi-file `_lodNN` sibling families (e.g. same building destruct level)
+    family_members: dict[tuple[str, str], list[int]] = {}
+    for idx, fp in enumerate(paths):
+        fkey = rmv2_materials.lod_family_key(fp)
+        if fkey is not None:
+            family_members.setdefault(fkey, []).append(idx)
+
+    preloaded: dict[int, rf.RmvFile] = {}
+    file_combined_plans: dict[int, list[rmv2_materials.LodMaterialAssignment]] = {}
+    file_piece_plans: dict[
+        int, dict[tuple[str, int], rmv2_materials.LodMaterialAssignment]
+    ] = {}
+    family_single_caches: dict[tuple[str, str], dict[rmv2_materials.SubMaterialKey, Any]] = {}
+
     with backend.undo_block(f"Import {len(paths)} Total War RMV2 files"):
-        for fp in paths:
+        for fkey, member_indices in family_members.items():
+            if len(member_indices) < 2:
+                continue
+            family_single_caches[fkey] = {}
+            fam_base_name = rmv2_materials.lod_family_base_name(paths[member_indices[0]])
+            fam_fallback = os.path.dirname(paths[member_indices[0]])
+            for idx in member_indices:
+                fp = paths[idx]
+                with open(fp, "rb") as handle:
+                    data = handle.read()
+                try:
+                    preloaded[idx] = rf.load(data)
+                except rf.RmvFormatError as exc:
+                    raise Rmv2ImportError(f"{os.path.basename(fp)}: {exc}") from exc
+
+            if combine_lods:
+                flat_specs: list[tuple[str, list[rmv2_materials.SubMaterialEntry]]] = []
+                slices: list[tuple[int, int, int]] = []
+                for idx in member_indices:
+                    rmv = preloaded[idx]
+                    lods = rmv.lods[:1] if first_only else rmv.lods
+                    stem = os.path.splitext(os.path.basename(paths[idx]))[0]
+                    specs = _collect_rmv2_combined_lod_specs(
+                        lods, stem, os.path.dirname(paths[idx])
+                    )
+                    start = len(flat_specs)
+                    flat_specs.extend(specs)
+                    slices.append((idx, start, len(flat_specs)))
+                planned = rmv2_materials.plan_lod_materials(
+                    backend=backend,
+                    lod_entries=flat_specs,
+                    shared_base_name=fam_base_name,
+                    build_materials=build_mats,
+                    texture_root=texture_root,
+                    default_fallback_dir=fam_fallback,
+                )
+                for idx, start, end in slices:
+                    file_combined_plans[idx] = planned[start:end]
+            else:
+                fam_piece_groups: dict[
+                    str,
+                    list[tuple[int, int, str, list[rmv2_materials.SubMaterialEntry]]],
+                ] = {}
+                for idx in member_indices:
+                    file_piece_plans[idx] = {}
+                    rmv = preloaded[idx]
+                    lods = rmv.lods[:1] if first_only else rmv.lods
+                    stem = os.path.splitext(os.path.basename(paths[idx]))[0]
+                    per_file = _collect_rmv2_piece_group_specs(
+                        lods, stem, os.path.dirname(paths[idx])
+                    )
+                    for base_gkey, items in per_file.items():
+                        for li, grp_base_name, entries in items:
+                            fam_piece_groups.setdefault(base_gkey, []).append(
+                                (idx, li, grp_base_name, entries)
+                            )
+                for base_gkey, group_items in fam_piece_groups.items():
+                    planned = rmv2_materials.plan_lod_materials(
+                        backend=backend,
+                        lod_entries=[
+                            (gname, entries)
+                            for _idx, _li, gname, entries in group_items
+                        ],
+                        shared_base_name=(
+                            rmv2_materials.strip_lod_tokens(group_items[0][2])
+                            or group_items[0][2]
+                        ),
+                        build_materials=build_mats,
+                        texture_root=texture_root,
+                        default_fallback_dir=fam_fallback,
+                    )
+                    for (idx, li, _gname, _entries), asgn in zip(group_items, planned):
+                        file_piece_plans[idx][(base_gkey, li)] = asgn
+
+        for idx, fp in enumerate(paths):
             base_stem = os.path.splitext(os.path.basename(fp))[0] or "model"
             count = used_layers.get(base_stem, 0) + 1
             used_layers[base_stem] = count
             file_layer = base_stem if count == 1 else f"{base_stem}_{count}"
+            fkey = rmv2_materials.lod_family_key(fp)
 
             root, stats, warns = _import_single_rmv2(
-                backend, fp, opts, target_layer=file_layer
+                backend,
+                fp,
+                opts,
+                target_layer=file_layer,
+                preloaded_rmv=preloaded.get(idx),
+                combined_assignments=file_combined_plans.get(idx),
+                piece_group_assignments=file_piece_plans.get(idx),
+                single_mat_cache=(
+                    family_single_caches.get(fkey) if fkey is not None else None
+                ),
             )
             if root is not None:
                 all_roots.append(root)

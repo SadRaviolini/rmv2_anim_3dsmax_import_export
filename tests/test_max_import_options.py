@@ -165,11 +165,12 @@ def test_beech_a_combined_per_lod_meshes_mat_ids_multisub_and_normals(
             )
             offset += cnt
 
-        # Multi/Sub-Object material when multiple subobjects exist; single material for 1 subobject
+        # Multi/Sub-Object material shared across non-billboard LODs (LOD0-LOD2);
+        # unique standalone material for billboard LOD3
         assert node.material is not None
         if len(sub_counts) > 1:
             assert node.material["material_type"] == "MULTI_SUB"
-            assert node.material["name"] == node.name
+            assert node.material["name"] == "Beech_A"
             assert node.material["numsubs"] == len(sub_counts)
             assert node.material["material_ids"] == [1, 2]
             assert len(node.material["sub_materials"]) == len(sub_counts)
@@ -204,6 +205,12 @@ def test_beech_a_combined_per_lod_meshes_mat_ids_multisub_and_normals(
         else:
             # LOD3 billboard has PositionUV without normals -> SG fallback {1}
             assert {int(v) for v in node.smoothing_groups} == {1}
+
+    # LOD0, LOD1, LOD2 share the exact same Multi/Sub-Object material instance;
+    # LOD3 billboard has its own unique material (different material_id & vertex format).
+    assert nodes[0].material is nodes[1].material
+    assert nodes[1].material is nodes[2].material
+    assert nodes[3].material is not nodes[0].material
 
 
 def test_rmv2_multi_file_import_creates_separate_layers_with_and_without_helpers(

@@ -19,12 +19,14 @@ from .. import (
     export_rmv2,
     export_vmpf,
     export_vwm,
+    export_windows_model,
     import_anim,
     import_arm,
     import_rma,
     import_rmv2,
     import_vmpf,
     import_vwm,
+    import_windows_model,
     materials,
     math3d,
     metadata,
@@ -39,12 +41,14 @@ from .dialogs import (
     ExportRmv2Dialog,
     ExportVmpfDialog,
     ExportVwmDialog,
+    ExportWindowsModelDialog,
     ImportAnimDialog,
     ImportArmDialog,
     ImportRmaDialog,
     ImportRmv2Dialog,
     ImportVmpfDialog,
     ImportVwmDialog,
+    ImportWindowsModelDialog,
     _add_row,
     _populate_combo,
     _set_tip,
@@ -398,6 +402,16 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
             self.btn_export_rma,
             "Export .rigid_model_animation (ARM rigid pieces plus embedded headerless .anim clip).",
         )
+        self.btn_import_windows = QtWidgets.QPushButton("Import Windows...", inner)
+        _set_tip(
+            self.btn_import_windows,
+            "Import one or multiple .windows_model files (Empire / Napoleon / Shogun 2 named building windows and doors).",
+        )
+        self.btn_export_windows = QtWidgets.QPushButton("Export Windows...", inner)
+        _set_tip(
+            self.btn_export_windows,
+            "Export named building window/door meshes to a .windows_model file with overall bounding box.",
+        )
 
         self.btn_import_arm.clicked.connect(self.action_import_arm)
         self.btn_export_arm.clicked.connect(self.action_export_arm)
@@ -407,6 +421,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         self.btn_export_vwm.clicked.connect(self.action_export_vwm)
         self.btn_import_rma.clicked.connect(self.action_import_rma)
         self.btn_export_rma.clicked.connect(self.action_export_rma)
+        self.btn_import_windows.clicked.connect(self.action_import_windows_model)
+        self.btn_export_windows.clicked.connect(self.action_export_windows_model)
 
         l_grid.addWidget(self.btn_import_arm, 0, 0)
         l_grid.addWidget(self.btn_export_arm, 0, 1)
@@ -416,6 +432,8 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
         l_grid.addWidget(self.btn_export_vwm, 2, 1)
         l_grid.addWidget(self.btn_import_rma, 3, 0)
         l_grid.addWidget(self.btn_export_rma, 3, 1)
+        l_grid.addWidget(self.btn_import_windows, 4, 0)
+        l_grid.addWidget(self.btn_export_windows, 4, 1)
         layout.addWidget(legacy_box)
 
         self.io_log = QtWidgets.QPlainTextEdit(inner)
@@ -2872,3 +2890,72 @@ class TotalWarDockWidget(QtWidgets.QDockWidget):
                 self._append_log(f"  [warn] {w}")
         except (export_rma.RmaExportError, OSError, ValueError, RuntimeError) as exc:
             self._report_error("Export RMA Failed", exc)
+
+    def action_import_windows_model(self) -> None:
+        dlg = ImportWindowsModelDialog(
+            self,
+            default_texture_root=self.get_texture_root(),
+            **self._dialog_defaults(),
+        )
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        paths = dlg.filepaths()
+        opts = dlg.get_options()
+        try:
+            if len(paths) > 1:
+                roots, stats, warnings = import_windows_model.import_files(
+                    self.backend, paths, opts
+                )
+                sel = roots if roots else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported {stats['files']} Windows Model files: "
+                    f"{stats['parts']} parts, {stats['vertices']} verts, "
+                    f"{stats['triangles']} tris."
+                )
+            else:
+                root, stats, warnings = import_windows_model.import_file(
+                    self.backend, dlg.filepath(), opts
+                )
+                sel = [root] if root is not None else list(stats.get("nodes", []))
+                if sel:
+                    self.backend.set_selection(sel)
+                self.refresh_from_selection()
+                self._append_log(
+                    f"Imported Windows Model '{os.path.basename(dlg.filepath())}': "
+                    f"{stats['parts']} parts, {stats['vertices']} verts, "
+                    f"{stats['triangles']} tris."
+                )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (
+            import_windows_model.WindowsModelImportError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            self._report_error("Import Windows Model Failed", exc)
+
+    def action_export_windows_model(self) -> None:
+        dlg = ExportWindowsModelDialog(self, **self._dialog_defaults())
+        if dlg.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+            return
+        try:
+            stats, warnings = export_windows_model.export_file(
+                self.backend, dlg.filepath(), dlg.get_options()
+            )
+            self._append_log(
+                f"Exported Windows Model '{os.path.basename(dlg.filepath())}': "
+                f"{stats['parts']} parts, {stats['vertices']} verts, {stats['bytes']} bytes."
+            )
+            for w in warnings:
+                self._append_log(f"  [warn] {w}")
+        except (
+            export_windows_model.WindowsModelExportError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            self._report_error("Export Windows Model Failed", exc)

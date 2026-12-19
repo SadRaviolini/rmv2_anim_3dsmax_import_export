@@ -20,6 +20,7 @@ APP_DATA_SLOT_EXTRA_ATTRS = 2
 RMV2_VERSIONS = (0, 1, 2, 3, 5, 6, 7, 8)
 ANIM_VERSIONS = (0, 1, 4, 5, 6, 7, 8)
 ARM_VERSIONS = (0, 1, 2, 3, 4, 5)
+WINDOWS_VERSIONS = (1, 2, 3, 4, 5)
 VMPF_VERSIONS = (0, 2, 3)
 VWM_VERSIONS = (0, 1)
 
@@ -30,6 +31,7 @@ CONTAINER_ITEMS: list[tuple[str, str, str]] = [
     ("RMV2", "RMV2 (.rigid_model_v2)", "Total War Rigid Model v2 container (Shogun 2 through Warhammer 3)"),
     ("ARM", "ARM (.animatable_rigid_model)", "Animatable Rigid Model — rigid pieces attached to skeleton bones (Empire / Napoleon / Shogun 2)"),
     ("RIGID", "Rigid Model (.rigid_model)", "Static Rigid Model with overall bounding box (Empire / Napoleon / Shogun 2)"),
+    ("WINDOWS", "Windows Model (.windows_model)", "Named building windows/doors model with overall bounding box (Empire / Napoleon / Shogun 2)"),
     ("VMPF", "VMPF (.variant_part_mesh)", "Variant Part Mesh — Shogun 2 unit parts (skinned or rigid/named library)"),
     ("VWM", "VWM (.variant_weighted_mesh)", "Variant Weighted Mesh — Empire & Napoleon multi-influence unit parts + rigid attachments"),
 ]
@@ -52,6 +54,14 @@ ARM_VERSION_ITEMS: list[tuple[int, str, str]] = [
     (2, "v2 (Shogun 2, 3 textures)", "ARM/Rigid v2 — 3 texture slots, colour + UV0, no shader parameters"),
     (1, "v1 (Empire / Napoleon)", "ARM/Rigid v1 — 1 diffuse texture slot, colour + UV0, no shader parameters"),
     (0, "Headerless (v0)", "Headerless ARM/Rigid v0 — 1 diffuse texture slot, UV0 only, no colour or parameters"),
+]
+
+WINDOWS_VERSION_ITEMS: list[tuple[int, str, str]] = [
+    (5, "v5 (Napoleon / Shogun 2)", "Windows Model v5 — 4 texture slots, shader parameters, colour + UV0 + UV1"),
+    (4, "v4 (Empire / Napoleon)", "Windows Model v4 — 4 texture slots, shader parameters, colour + UV0 + UV1"),
+    (3, "v3 (no params)", "Windows Model v3 — 4 texture slots, colour + UV0 + UV1, no shader parameters"),
+    (2, "v2 (3 textures)", "Windows Model v2 — 3 texture slots, colour + UV0, no shader parameters"),
+    (1, "v1 (1 texture)", "Windows Model v1 — 1 diffuse texture slot, colour + UV0, no shader parameters"),
 ]
 
 VMPF_VERSION_ITEMS: list[tuple[int, str, str]] = [
@@ -711,7 +721,7 @@ def active_version(rs: RootSettings | None) -> int:
     if rs is None:
         return 8
     c = str(rs.container or "RMV2").upper()
-    if c in ("ARM", "RIGID"):
+    if c in ("ARM", "RIGID", "WINDOWS"):
         return int(rs.arm_version)
     if c == "VMPF":
         return int(rs.vmpf_version)
@@ -724,7 +734,7 @@ def set_active_version(rs: RootSettings, version: int) -> None:
     """Set the version integer on `rs` corresponding to `rs.container`."""
     c = str(rs.container or "RMV2").upper()
     v = int(version)
-    if c in ("ARM", "RIGID"):
+    if c in ("ARM", "RIGID", "WINDOWS"):
         rs.arm_version = v
     elif c == "VMPF":
         rs.vmpf_version = v
@@ -739,6 +749,8 @@ def version_items_for_container(container: str) -> list[tuple[int, str, str]]:
     c = str(container or "RMV2").upper()
     if c in ("ARM", "RIGID"):
         return ARM_VERSION_ITEMS
+    if c == "WINDOWS":
+        return WINDOWS_VERSION_ITEMS
     if c == "VMPF":
         return VMPF_VERSION_ITEMS
     if c == "VWM":
@@ -981,7 +993,7 @@ def ensure_default_textures(settings: MeshSettings, container: str = "RMV2") -> 
     if settings.textures_initialized:
         return
     c = str(container or "RMV2").upper()
-    if c in ("ARM", "RIGID"):
+    if c in ("ARM", "RIGID", "WINDOWS"):
         arm_slot_ids = (
             rf.TEXTURE_TYPE_DIFFUSE,
             rf.TEXTURE_TYPE_NORMAL,

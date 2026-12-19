@@ -63,6 +63,8 @@ def collection_caps(container: str, version: int) -> set[str]:
         return {"skeleton_name"}
     if c == "RIGID":
         return set()
+    if c == "WINDOWS":
+        return set()
     if c == "VMPF":
         caps = {"lod_ladder", "lod_levels", "auto_lods", "lod_overrides", "skeleton_name", "shader_params", "has_attachment"}
         if v >= 3:
@@ -110,6 +112,11 @@ def object_caps(container: str, version: int, is_attachment: bool = False) -> se
         return caps
     if c == "RIGID":
         caps = {"textures"}
+        if v >= armf._PARAMS_FROM_VERSION:
+            caps.add("shader_params")
+        return caps
+    if c == "WINDOWS":
+        caps = {"model_name", "textures"}
         if v >= armf._PARAMS_FROM_VERSION:
             caps.add("shader_params")
         return caps
